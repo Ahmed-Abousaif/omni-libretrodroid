@@ -109,6 +109,8 @@ add_library(libretrodroid SHARED
         vulkan/vulkancontext.cpp
         renderers/vulkan/vulkanrenderer.h
         renderers/vulkan/vulkanrenderer.cpp
+        nativehooks.h
+        nativehooks.cpp
         ${LIBRETRO_COMMON}
 )
 

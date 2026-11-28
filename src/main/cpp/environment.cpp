@@ -81,6 +81,12 @@ void Environment::deinitialize() {
     gameGeometryAspectRatio = -1.0f;
 
     rumbleStates.fill(libretrodroid::RumbleState {});
+
+    {
+        std::lock_guard<std::mutex> lock(memoryMapMutex);
+        memoryDescriptors.clear();
+        memoryAddrspaces.clear();
+    }
 }
 
 void Environment::updateVariable(const std::string& key, const std::string& value) {
@@ -668,10 +674,55 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             return false;
         }
 
+        case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
+            LOGI("Called RETRO_ENVIRONMENT_SET_MEMORY_MAPS");
+            return environment_handle_set_memory_maps(static_cast<const struct retro_memory_map*>(data));
+
         default:
             LOGI("Unhandled callback environment cmd: 0x%x (%u)", cmd, cmd);
             return false;
     }
+}
+
+bool Environment::environment_handle_set_memory_maps(const struct retro_memory_map* memory_map) {
+    std::function<void()> cbCopy;
+    {
+        std::lock_guard<std::mutex> lock(memoryMapMutex);
+        memoryDescriptors.clear();
+        memoryAddrspaces.clear();
+
+        if (memory_map && memory_map->descriptors && memory_map->num_descriptors > 0) {
+            memoryDescriptors.reserve(memory_map->num_descriptors);
+            for (unsigned i = 0; i < memory_map->num_descriptors; ++i) {
+                struct retro_memory_descriptor copy = memory_map->descriptors[i];
+                if (copy.addrspace) {
+                    memoryAddrspaces.emplace_back(copy.addrspace);
+                    copy.addrspace = memoryAddrspaces.back().c_str();
+                }
+                memoryDescriptors.push_back(copy);
+            }
+        }
+        cbCopy = memoryMapChangedCallback;
+    }
+    if (cbCopy) {
+        cbCopy();
+    }
+    return true;
+}
+
+size_t Environment::copyMemoryDescriptors(struct retro_memory_descriptor* outDescs, size_t maxCount) {
+    std::lock_guard<std::mutex> lock(memoryMapMutex);
+    const size_t total = memoryDescriptors.size();
+    if (outDescs && maxCount > 0) {
+        const size_t n = total < maxCount ? total : maxCount;
+        std::memcpy(outDescs, memoryDescriptors.data(), n * sizeof(struct retro_memory_descriptor));
+    }
+    return total;
+}
+
+void Environment::setMemoryMapChangedCallback(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(memoryMapMutex);
+    memoryMapChangedCallback = std::move(callback);
 }
 
 void Environment::setLanguage(const std::string& androidLanguage) {

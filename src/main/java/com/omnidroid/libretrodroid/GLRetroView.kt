@@ -32,7 +32,6 @@ import androidx.lifecycle.LifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.OnLifecycleEvent
 import androidx.lifecycle.coroutineScope
-import com.omnidroid.libretrodroid.KtUtils.awaitUninterruptibly
 import com.omnidroid.libretrodroid.gamepad.GamepadsManager
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.flow.Flow
@@ -40,6 +39,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.properties.Delegates
@@ -347,7 +348,13 @@ class GLRetroView(
 
     // These functions are called from the GL thread.
     private fun initializeCore() = catchExceptions {
-        if (isGameLoaded) return@catchExceptions
+        if (isGameLoaded) {
+            // Android may discard a preserved EGL context while the app is away.
+            // Rebuild graphics resources for the new context without reloading the ROM
+            // or registering a second render lifecycle observer.
+            LibretroDroid.onSurfaceCreated()
+            return@catchExceptions
+        }
         when {
             data.gameFilePath != null -> loadGameFromPath(data.gameFilePath!!)
             data.gameFileBytes != null -> loadGameFromBytes(data.gameFileBytes!!)
@@ -402,18 +409,25 @@ class GLRetroView(
         }
 
         val latch = CountDownLatch(1)
-        var result: T? = null
+        val cancelled = AtomicBoolean(false)
+        var result: Result<T>? = null
         queueEvent {
             try {
-                result = block()
+                if (!cancelled.get()) result = runCatching(block)
             } finally {
                 latch.countDown()
             }
         }
 
-        latch.awaitUninterruptibly()
-        @Suppress("UNCHECKED_CAST")
-        return result as T
+        try {
+            check(latch.await(5, TimeUnit.SECONDS)) { "Emulation thread did not respond" }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IllegalStateException("Interrupted waiting for emulation thread", e)
+        } finally {
+            cancelled.set(true)
+        }
+        return checkNotNull(result).getOrThrow()
     }
 
     private fun buildShader(config: ShaderConfig): GLRetroShader {

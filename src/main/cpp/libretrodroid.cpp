@@ -48,8 +48,14 @@
 #include "errorcodes.h"
 #include "vfs/vfs.h"
 #include "utils/adpf.h"
+#include "nativehooks.h"
 
 namespace libretrodroid {
+
+void notifyAfterFrameHook();
+void notifyAfterResetHook();
+void notifyMemoryMapChangedHook();
+void notifyBeforeUnloadHook();
 
 uintptr_t LibretroDroid::callback_get_current_framebuffer() {
     return LibretroDroid::getInstance().handleGetCurrentFrameBuffer();
@@ -515,6 +521,8 @@ void LibretroDroid::destroy() {
 
     LOGD("Performing libretrodroid destroy");
 
+    notifyBeforeUnloadHook();
+
     if (VulkanContext::getInstance().isVulkanRequested()) {
         if (VulkanContext::getInstance().getContextDestroy() != nullptr) {
             LOGI("Calling Vulkan context_destroy callback");
@@ -543,7 +551,10 @@ void LibretroDroid::destroy() {
     fpsSync = nullptr;
     audio = nullptr;
 
+    Environment::getInstance().setMemoryMapChangedCallback(nullptr);
     Environment::getInstance().deinitialize();
+    coreLibraryName.clear();
+    coreLibraryVersion.clear();
     VFS::getInstance().deinitialize();
 }
 
@@ -606,11 +617,13 @@ void LibretroDroid::step() {
         runStart = std::chrono::steady_clock::now();
     }
 
-    for (size_t i = 0; i < frames * frameSpeed; i++)
+    for (size_t i = 0; i < frames * frameSpeed; i++) {
         for (const auto& event : input->takeKeyboardEvents()) {
             Environment::getInstance().dispatchKeyboardEvent(event.down, event.key, event.character, event.modifiers);
         }
         core->retro_run();
+        notifyAfterFrameHook();
+    }
 
     std::chrono::steady_clock::time_point renderStart;
     double runMs = 0.0;
@@ -815,6 +828,7 @@ void LibretroDroid::reset() {
     std::lock_guard<std::mutex> lock(coreLock);
 
     core->retro_reset();
+    notifyAfterResetHook();
 }
 
 std::pair<int8_t*, size_t> LibretroDroid::serializeState() {
@@ -859,6 +873,15 @@ void LibretroDroid::clearRequiresVideoRefresh() {
 }
 
 void LibretroDroid::afterGameLoad() {
+    Environment::getInstance().setMemoryMapChangedCallback([]() {
+        notifyMemoryMapChangedHook();
+    });
+
+    struct retro_system_info sys_info {};
+    core->retro_get_system_info(&sys_info);
+    coreLibraryName = sys_info.library_name ? sys_info.library_name : "";
+    coreLibraryVersion = sys_info.library_version ? sys_info.library_version : "";
+
     struct retro_system_av_info system_av_info {};
     core->retro_get_system_av_info(&system_av_info);
 
@@ -881,6 +904,16 @@ void LibretroDroid::afterGameLoad() {
         int64_t targetDurationNanos = static_cast<int64_t>(1e9 / system_av_info.timing.fps);
         ADPFManager::getInstance().startSession(gettid(), targetDurationNanos);
     }
+
+    notifyMemoryMapChangedHook();
+}
+
+void* LibretroDroid::getCoreMemoryData(unsigned id) {
+    return core ? core->retro_get_memory_data(id) : nullptr;
+}
+
+size_t LibretroDroid::getCoreMemorySize(unsigned id) {
+    return core ? core->retro_get_memory_size(id) : 0;
 }
 
 float LibretroDroid::findDefaultAspectRatio(const retro_system_av_info& system_av_info) {

@@ -151,6 +151,11 @@ public:
 
     void resetGlobalVariables();
 
+    void* getCoreMemoryData(unsigned id);
+    size_t getCoreMemorySize(unsigned id);
+    const std::string& getCoreLibraryName() const { return coreLibraryName; }
+    const std::string& getCoreLibraryVersion() const { return coreLibraryVersion; }
+
     // Handle callbacks
     void handleVideoRefresh(const void *data, unsigned width, unsigned height, size_t pitch);
     size_t handleAudioCallback(const int16_t* data, size_t frames);
@@ -204,6 +209,8 @@ private:
     std::unique_ptr<FPSSync> fpsSync;
     std::unique_ptr<Input> input;
     std::unique_ptr<Rumble> rumble;
+    std::string coreLibraryName;
+    std::string coreLibraryVersion;
 };
 
 } //namespace libretrodroid

@@ -27,6 +27,9 @@
 #include <EGL/egl.h>
 #include <unordered_map>
 #include <array>
+#include <deque>
+#include <mutex>
+#include <functional>
 
 #include "../../libretro-common/include/libretro.h"
 #include "log.h"
@@ -113,6 +116,9 @@ public:
     const std::string& getSavesDirectory() const { return savesDirectory; }
     const std::string& getSystemDirectory() const { return systemDirectory; }
 
+    size_t copyMemoryDescriptors(struct retro_memory_descriptor* outDescs, size_t maxCount);
+    void setMemoryMapChangedCallback(std::function<void()> callback);
+
 private:
     bool environment_handle_set_variables(const struct retro_variable* received);
     bool environment_handle_get_variable(struct retro_variable* requested);
@@ -120,6 +126,7 @@ private:
     bool environment_handle_set_hw_render(struct retro_hw_render_callback* hw_render_callback);
     bool environment_handle_get_vfs_interface(struct retro_vfs_interface_info* vfs_interface_info);
     bool environment_handle_get_microphone_interface(struct retro_microphone_interface* microphone_interface);
+    bool environment_handle_set_memory_maps(const struct retro_memory_map* memory_map);
 
 private:
     retro_hw_context_reset_t hw_context_reset = nullptr;
@@ -153,6 +160,11 @@ private:
     bool dirtyVariables = false;
 
     std::vector<std::vector<struct Controller>> controllers;
+
+    std::mutex memoryMapMutex;
+    std::vector<struct retro_memory_descriptor> memoryDescriptors;
+    std::deque<std::string> memoryAddrspaces;
+    std::function<void()> memoryMapChangedCallback;
 };
 
 struct Variable {

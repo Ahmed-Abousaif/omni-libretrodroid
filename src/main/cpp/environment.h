@@ -56,6 +56,7 @@ public:
     void setEnableMicrophone(bool value);
 
 private:
+    retro_keyboard_event_t keyboardCallback = nullptr;
     Environment() {}
 
 public:
@@ -66,6 +67,7 @@ public:
     );
 
     void deinitialize();
+    void dispatchKeyboardEvent(bool down, unsigned key, uint32_t character, uint16_t modifiers);
 
     void updateVariable(const std::string &key, const std::string &value);
 

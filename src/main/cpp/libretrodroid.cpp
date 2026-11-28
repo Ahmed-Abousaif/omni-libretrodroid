@@ -326,6 +326,10 @@ void LibretroDroid::onTouchEvent(float xAxis, float yAxis) {
     }
 }
 
+void LibretroDroid::onKeyboardEvent(bool down, unsigned key, uint32_t character, uint16_t modifiers) {
+    if (input) input->onKeyboardEvent(down, key, character, modifiers);
+}
+
 void LibretroDroid::onKeyEvent(unsigned int port, int action, int keyCode) {
     LOGD("Received key event with action (%d) and keycode (%d)", action, keyCode);
     if (input) {
@@ -603,6 +607,9 @@ void LibretroDroid::step() {
     }
 
     for (size_t i = 0; i < frames * frameSpeed; i++)
+        for (const auto& event : input->takeKeyboardEvents()) {
+            Environment::getInstance().dispatchKeyboardEvent(event.down, event.key, event.character, event.modifiers);
+        }
         core->retro_run();
 
     std::chrono::steady_clock::time_point renderStart;

@@ -22,6 +22,8 @@
 #include <mutex>
 #include <unordered_set>
 #include <array>
+#include <vector>
+#include "../../libretro-common/include/libretro.h"
 
 namespace libretrodroid {
 
@@ -55,6 +57,9 @@ public:
 
     int16_t getInputState(unsigned port, unsigned device, unsigned index, unsigned id);
 
+    struct KeyboardEvent { bool down; unsigned key; uint32_t character; uint16_t modifiers; };
+    void onKeyboardEvent(bool down, unsigned key, uint32_t character, uint16_t modifiers);
+    std::vector<KeyboardEvent> takeKeyboardEvents();
     void onKeyEvent(unsigned int port, int action, int keyCode);
     void onMotionEvent(int port, int motionSource, float xAxis, float yAxis);
 
@@ -71,6 +76,8 @@ private:
     // whole pad set so heavy cores (long steps) cannot tear unordered_set.
     mutable std::mutex padsMutex;
     GamePadState pads[4];
+    std::unordered_set<unsigned> keyboardKeys;
+    std::vector<KeyboardEvent> keyboardEvents;
 };
 
 }

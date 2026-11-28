@@ -51,7 +51,12 @@ void Environment::initialize(
     savesDirectory = requiredSavesDirectory;
 }
 
+void Environment::dispatchKeyboardEvent(bool down, unsigned key, uint32_t character, uint16_t modifiers) {
+    if (keyboardCallback) keyboardCallback(down, key, character, modifiers);
+}
+
 void Environment::deinitialize() {
+    keyboardCallback = nullptr;
     TextInput::instance().reset();
     callback_get_current_framebuffer = nullptr;
     hw_context_reset = nullptr;
@@ -299,6 +304,10 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             }
             return true;
         }
+
+        case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK:
+            keyboardCallback = data ? static_cast<const retro_keyboard_callback*>(data)->callback : nullptr;
+            return true;
 
         case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
             LOGI("Called SET_INPUT_DESCRIPTORS");

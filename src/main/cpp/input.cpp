@@ -34,6 +34,8 @@ int16_t Input::getInputState(unsigned port, unsigned device, unsigned index, uns
     unsigned deviceType = device & RETRO_DEVICE_MASK;
 
     switch (deviceType) {
+        case RETRO_DEVICE_KEYBOARD:
+            return keyboardKeys.count(id) != 0;
         case RETRO_DEVICE_JOYPAD: {
             if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
                 int16_t mask = 0;
@@ -216,6 +218,20 @@ int Input::convertAndroidToLibretroKey(int keyCode) const {
         default:
             return UNKNOWN_KEY;
     }
+}
+
+void Input::onKeyboardEvent(bool down, unsigned key, uint32_t character, uint16_t modifiers) {
+    if (key == RETROK_UNKNOWN || key >= RETROK_LAST) return;
+    std::lock_guard<std::mutex> lock(padsMutex);
+    if (down) keyboardKeys.insert(key); else keyboardKeys.erase(key);
+    keyboardEvents.push_back({down, key, character, modifiers});
+}
+
+std::vector<Input::KeyboardEvent> Input::takeKeyboardEvents() {
+    std::lock_guard<std::mutex> lock(padsMutex);
+    std::vector<KeyboardEvent> events;
+    events.swap(keyboardEvents);
+    return events;
 }
 
 void Input::onKeyEvent(unsigned int port, int action, int keyCode) {

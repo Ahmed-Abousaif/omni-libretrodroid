@@ -170,6 +170,10 @@ class GLRetroView(
         }
     }
 
+    fun resetCheats(useEmulationThread: Boolean = true) {
+        runOnEmulationThread(useEmulationThread) { LibretroDroid.resetCheat() }
+    }
+
     fun setCheat(index: Int, enable: Boolean, code: String, useEmulationThread: Boolean = true) {
         runOnEmulationThread(useEmulationThread) {
             LibretroDroid.setCheat(index, enable, code)

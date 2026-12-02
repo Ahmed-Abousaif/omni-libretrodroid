@@ -35,11 +35,18 @@ public:
     unsigned advanceFrames();
     void wait();
     double getTimeStretchFactor();
+    double getAudioPacingRateMultiplier() const;
     bool usesVSync() const { return useVSync; }
     // Pace in software even when the screen rate matches content. Used when
     // present itself must not block, so a core thread can keep using the queue.
-    void setSoftwarePace(bool enabled) { softwarePace = enabled; }
+    // Returns true when the change switches the clock driving the core.
+    bool setSoftwarePace(bool enabled) {
+        const bool pacingChanged = useVSync && softwarePace != enabled;
+        softwarePace = enabled;
+        return pacingChanged;
+    }
 private:
+    bool isDisplayPaced() const { return useVSync && !softwarePace; }
 
     double screenRefreshRate;
     double contentRefreshRate;

@@ -59,6 +59,7 @@ public:
 public:
     void write(const int16_t *data, size_t frames);
     void setPlaybackSpeed(const double newPlaybackSpeed);
+    void setInputRateMultiplier(double multiplier);
 
 private:
     static int32_t roundToEven(int32_t x);
@@ -88,6 +89,7 @@ private:
     double contentRefreshRate = 60.0;
 
     double baseConversionFactor = 1.0;
+    std::atomic<float> inputRateMultiplier { 1.0f };
 
     double framesToSubmit = 0.0;
     double errorIntegral = 0.0;

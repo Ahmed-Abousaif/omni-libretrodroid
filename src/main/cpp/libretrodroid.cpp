@@ -97,6 +97,18 @@ void LibretroDroid::updateAudioSampleRateMultiplier() {
     }
 }
 
+void LibretroDroid::updateAudioFramePacing() {
+    if (audioCoreToBufferRate > 0.0) {
+        audio->setInputRateMultiplier(audioCoreToBufferRate * fpsSync->getAudioPacingRateMultiplier());
+    }
+}
+
+void LibretroDroid::updateVulkanSoftwarePacing() {
+    if (fpsSync->setSoftwarePace(nonBlockingVulkanPresent || vulkanRenderer->isUsingMailbox())) {
+        updateAudioFramePacing();
+    }
+}
+
 // TODO... Do we really need this?
 void LibretroDroid::resetGlobalVariables() {
     core = nullptr;
@@ -564,6 +576,9 @@ void LibretroDroid::resume() {
     input = std::make_unique<Input>();
 
     fpsSync->reset();
+    if (audioCoreToBufferRate > 0.0 && vulkanRenderer) {
+        updateVulkanSoftwarePacing();
+    }
     audio->start();
     refreshAspectRatio();
 }
@@ -599,7 +614,7 @@ void LibretroDroid::step() {
         // MAILBOX returns immediately; the frame wait below runs after the lock
         // is released, and only if MAILBOX was actually selected.
         vulkanRenderer->setAllowMailbox(!fpsSync->usesVSync() || nonBlockingVulkanPresent);
-        fpsSync->setSoftwarePace(nonBlockingVulkanPresent || vulkanRenderer->isUsingMailbox());
+        updateVulkanSoftwarePacing();
     }
 
     unsigned frames = 1;
@@ -887,14 +902,19 @@ void LibretroDroid::afterGameLoad() {
 
     fpsSync = std::make_unique<FPSSync>(system_av_info.timing.fps, screenRefreshRate);
 
-    double inputSampleRate = system_av_info.timing.sample_rate * fpsSync->getTimeStretchFactor();
+    const double coreSampleRate = system_av_info.timing.sample_rate;
+    const auto inputSampleRate = static_cast<int32_t>(std::lround(coreSampleRate * fpsSync->getTimeStretchFactor()));
+    // Keep the original FIFO sizing. Only these cores opt in to correcting the resampler's input rate.
+    const bool correctAudioPacing = coreLibraryName == "Gambatte" || coreLibraryName == "mGBA";
+    audioCoreToBufferRate = correctAudioPacing && inputSampleRate > 0 ? coreSampleRate / inputSampleRate : 0.0;
 
     audio = std::make_unique<Audio>(
-        (int32_t) std::lround(inputSampleRate),
+        inputSampleRate,
         system_av_info.timing.fps,
         preferLowLatencyAudio
     );
 
+    updateAudioFramePacing();
     updateAudioSampleRateMultiplier();
 
     defaultAspectRatio = findDefaultAspectRatio(system_av_info);

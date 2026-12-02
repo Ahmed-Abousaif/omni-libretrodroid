@@ -128,7 +128,8 @@ void Audio::updateStretch(size_t frames) {
         return;
     }
 
-    const double ratio = (static_cast<double>(stretchWindowFrames) / elapsed) / inputSampleRate;
+    const double expectedInputRate = inputSampleRate * static_cast<double>(inputRateMultiplier.load(std::memory_order_relaxed));
+    const double ratio = (static_cast<double>(stretchWindowFrames) / elapsed) / expectedInputRate;
     stretchWindowFrames = 0;
     stretchWindowStart = now;
 
@@ -201,9 +202,14 @@ void Audio::setPlaybackSpeed(const double newPlaybackSpeed) {
     playbackSpeed = newPlaybackSpeed;
 }
 
+void Audio::setInputRateMultiplier(double multiplier) {
+    inputRateMultiplier.store(static_cast<float>(multiplier), std::memory_order_relaxed);
+}
+
 oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void *audioData, int32_t numFrames) {
     double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames);
-    double finalConversionFactor = baseConversionFactor * dynamicBufferFactor * playbackSpeed;
+    const double pacingMultiplier = inputRateMultiplier.load(std::memory_order_relaxed);
+    double finalConversionFactor = baseConversionFactor * pacingMultiplier * dynamicBufferFactor * playbackSpeed;
 
     // When using low-latency stream, numFrames is very low (~100) and the dynamic buffer scaling doesn't work with rounding.
     // By keeping track of the "fractional" frames we can keep the error smaller.

@@ -22,7 +22,7 @@
 namespace libretrodroid {
 
 unsigned FPSSync::advanceFrames() {
-    if (useVSync && !softwarePace) return 1;
+    if (isDisplayPaced()) return 1;
 
     if (lastFrame == MIN_TIME) {
         start();
@@ -56,8 +56,12 @@ double FPSSync::getTimeStretchFactor() {
     return useVSync ? contentRefreshRate / screenRefreshRate : 1.0;
 }
 
+double FPSSync::getAudioPacingRateMultiplier() const {
+    return isDisplayPaced() ? screenRefreshRate / contentRefreshRate : 1.0;
+}
+
 void FPSSync::wait() {
-    if (useVSync && !softwarePace) return;
+    if (isDisplayPaced()) return;
     if (lastFrame == MIN_TIME) {
         start();
     }

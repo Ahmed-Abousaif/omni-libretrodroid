@@ -164,6 +164,8 @@ public:
 
 private:
     void updateAudioSampleRateMultiplier();
+    void updateAudioFramePacing();
+    void updateVulkanSoftwarePacing();
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
     void afterGameLoad();
 
@@ -177,6 +179,7 @@ protected:
 
 private:
     unsigned int frameSpeed = 1;
+    double audioCoreToBufferRate = 0.0;
     bool audioEnabled = true;
     bool preferLowLatencyAudio = false;
     bool rumbleEnabled = false;

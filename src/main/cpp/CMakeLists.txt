@@ -61,13 +61,13 @@ add_library(libretrodroid SHARED
         renderers/es3/imagerendereres3.cpp
         audio.h
         audio.cpp
+        handheldaudio.cpp
         stats.h
         stats.cpp
-        resamplers/resampler.h
         resamplers/linearresampler.h
         resamplers/linearresampler.cpp
-        resamplers/sincresampler.h
-        resamplers/sincresampler.cpp
+        resamplers/gameboyfilter.cpp
+        resamplers/streamresampler.cpp
         fpssync.h
         fpssync.cpp
         environment.h

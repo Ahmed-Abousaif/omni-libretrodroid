@@ -26,9 +26,9 @@ public:
     static void setProfilingEnabled(bool enabled);
     static bool isProfilingEnabled();
 
-    static void noteAudioWrite(size_t frames);
+    static void noteAudioDiscard(size_t frames);
     static void noteUnderrun(int32_t missingFrames);
-    static void noteAudioState(double fillPercent, int32_t xruns, double piAdjustment);
+    static void noteAudioState(double fillPercent, int32_t xruns);
     static void noteStep(double retroRunMs, double presentIntervalMs);
 
     // Modern frame pacing, GPU execution, and pipeline compilation telemetry

@@ -15,28 +15,34 @@
  *     along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include <cmath>
 #include <algorithm>
+#include <cstring>
 #include "linearresampler.h"
 
 namespace libretrodroid {
 
 void LinearResampler::resample(const int16_t *source, int32_t inputFrames, int16_t *sink, int32_t sinkFrames) {
-    double outputTime = 0;
-    double outputTimeStep = 1.0 / sinkFrames;
+    if (sinkFrames <= 0) return;
+    if (inputFrames <= 0) {
+        std::fill_n(sink, 2 * sinkFrames, int16_t{0});
+        return;
+    }
+    if (inputFrames == sinkFrames) {
+        std::memcpy(sink, source, 2 * sinkFrames * sizeof(int16_t));
+        return;
+    }
 
-    double floatingPart, integerPart;
-
-    while (sinkFrames > 0) {
-        floatingPart = std::modf(outputTime * inputFrames, &integerPart);
-
-        int32_t floorFrame = integerPart;
-        int32_t ceilFrame = std::min(floorFrame + 1, inputFrames - 1);
-
-        *sink++ = source[ceilFrame * 2] * (floatingPart) + source[floorFrame * 2] * (1.0 - floatingPart);
-        *sink++ = source[ceilFrame * 2 + 1] * (floatingPart) + source[floorFrame * 2 + 1] * (1.0 - floatingPart);
-        outputTime += outputTimeStep;
-        sinkFrames--;
+    const double step = static_cast<double>(inputFrames) / sinkFrames;
+    for (int32_t frame = 0; frame < sinkFrames; ++frame) {
+        const double position = frame * step;
+        const auto base = static_cast<int32_t>(position);
+        const auto next = std::min(base + 1, inputFrames - 1);
+        const double fraction = position - base;
+        for (int channel = 0; channel < 2; ++channel) {
+            const auto current = source[base * 2 + channel];
+            const auto difference = source[next * 2 + channel] - current;
+            sink[frame * 2 + channel] = static_cast<int16_t>(current + difference * fraction);
+        }
     }
 }
 

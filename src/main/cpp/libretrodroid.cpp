@@ -71,7 +71,11 @@ void LibretroDroid::callback_hw_video_refresh(
 }
 
 void LibretroDroid::callback_audio_sample(int16_t left, int16_t right) {
-    LOGE("callback audio sample (left, right) has been called");
+    auto& droid = getInstance();
+    const auto offset = droid.pendingAudioFrames++ * 2;
+    droid.pendingAudioSamples[offset] = left;
+    droid.pendingAudioSamples[offset + 1] = right;
+    if (droid.pendingAudioFrames * 2 == droid.pendingAudioSamples.size()) droid.flushAudioSamples();
 }
 
 size_t LibretroDroid::callback_set_audio_sample_batch(const int16_t *data, size_t frames) {
@@ -97,28 +101,19 @@ void LibretroDroid::updateAudioSampleRateMultiplier() {
     }
 }
 
-void LibretroDroid::updateAudioFramePacing() {
-    if (audioCoreToBufferRate > 0.0) {
-        audio->setInputRateMultiplier(audioCoreToBufferRate * fpsSync->getAudioPacingRateMultiplier());
-    }
-}
-
-void LibretroDroid::updateVulkanSoftwarePacing() {
-    if (fpsSync->setSoftwarePace(nonBlockingVulkanPresent || vulkanRenderer->isUsingMailbox())) {
-        updateAudioFramePacing();
-    }
-}
-
 // TODO... Do we really need this?
 void LibretroDroid::resetGlobalVariables() {
+    coreGameLoaded.store(false, std::memory_order_release);
     core = nullptr;
     audio = nullptr;
+    pendingAudioFrames = 0;
     video = nullptr;
     vulkanRenderer = nullptr;
     fpsSync = nullptr;
     input = nullptr;
     rumble = nullptr;
     nonBlockingVulkanPresent = false;
+    smoothGameBoySound = true;
 }
 
 int LibretroDroid::availableDisks() {
@@ -152,6 +147,11 @@ void LibretroDroid::changeDisk(unsigned int index) {
 }
 
 void LibretroDroid::updateVariable(const Variable& variable) {
+    if (variable.key == "omnidroid_gambatte_smooth_sound") {
+        smoothGameBoySound = variable.value != "off";
+        if (audio) audio->setGameBoySmoothing(smoothGameBoySound);
+        return;
+    }
     Environment::getInstance().updateVariable(variable.key, variable.value);
 }
 
@@ -533,6 +533,7 @@ void LibretroDroid::destroy() {
 
     LOGD("Performing libretrodroid destroy");
 
+    coreGameLoaded.store(false, std::memory_order_release);
     notifyBeforeUnloadHook();
 
     if (VulkanContext::getInstance().isVulkanRequested()) {
@@ -576,9 +577,6 @@ void LibretroDroid::resume() {
     input = std::make_unique<Input>();
 
     fpsSync->reset();
-    if (audioCoreToBufferRate > 0.0 && vulkanRenderer) {
-        updateVulkanSoftwarePacing();
-    }
     audio->start();
     refreshAspectRatio();
 }
@@ -605,8 +603,6 @@ void LibretroDroid::step() {
     std::unique_lock<std::mutex> lock(coreLock);
     const auto stepStart = std::chrono::steady_clock::now();
 
-    LOGD("Stepping into retro_run()");
-
     if (vulkanRenderer && fpsSync) {
         // FIFO present blocks inside the queue lock for a full refresh. A core
         // that submits from its own thread (PS2's CPU thread) then only gets
@@ -614,7 +610,7 @@ void LibretroDroid::step() {
         // MAILBOX returns immediately; the frame wait below runs after the lock
         // is released, and only if MAILBOX was actually selected.
         vulkanRenderer->setAllowMailbox(!fpsSync->usesVSync() || nonBlockingVulkanPresent);
-        updateVulkanSoftwarePacing();
+        fpsSync->setSoftwarePace(nonBlockingVulkanPresent || vulkanRenderer->isUsingMailbox());
     }
 
     unsigned frames = 1;
@@ -623,7 +619,8 @@ void LibretroDroid::step() {
 
         // Heavy cores already spend the whole slice inside one retro_run.
         // Running a second one when late only deepens the stall.
-        frames = allowFrameCatchUp ? std::min(requestedFrames, 2u) : 1u;
+        frames = fpsSync->usesExactContentRate() ? requestedFrames
+                                                : (allowFrameCatchUp ? std::min(requestedFrames, 2u) : 1u);
     }
 
     const bool profiling = LRDStats::isProfilingEnabled();
@@ -637,6 +634,7 @@ void LibretroDroid::step() {
             Environment::getInstance().dispatchKeyboardEvent(event.down, event.key, event.character, event.modifiers);
         }
         core->retro_run();
+        if (pendingAudioFrames != 0) flushAudioSamples();
         notifyAfterFrameHook();
     }
 
@@ -762,7 +760,7 @@ void LibretroDroid::setFrameSpeed(unsigned int speed) {
 }
 
 void LibretroDroid::setAudioEnabled(bool enabled) {
-    audioEnabled = enabled;
+    audioEnabled.store(enabled, std::memory_order_relaxed);
 }
 
 void LibretroDroid::setShaderConfig(ShaderManager::Config shaderConfig) {
@@ -814,10 +812,18 @@ void LibretroDroid::handleVideoRefresh(
 }
 
 size_t LibretroDroid::handleAudioCallback(const int16_t *data, size_t frames) {
-    if (audio && audioEnabled) {
+    if (pendingAudioFrames != 0) flushAudioSamples();
+    if (audio && audioEnabled.load(std::memory_order_relaxed)) {
         audio->write(data, frames);
     }
     return frames;
+}
+
+void LibretroDroid::flushAudioSamples() {
+    if (audio && audioEnabled.load(std::memory_order_relaxed)) {
+        audio->write(pendingAudioSamples.data(), pendingAudioFrames);
+    }
+    pendingAudioFrames = 0;
 }
 
 int16_t LibretroDroid::handleSetInputState(
@@ -900,21 +906,27 @@ void LibretroDroid::afterGameLoad() {
     struct retro_system_av_info system_av_info {};
     core->retro_get_system_av_info(&system_av_info);
 
-    fpsSync = std::make_unique<FPSSync>(system_av_info.timing.fps, screenRefreshRate);
-
+    const double coreFps = system_av_info.timing.fps;
     const double coreSampleRate = system_av_info.timing.sample_rate;
+    Audio::Profile audioProfile = Audio::Profile::Legacy;
+    // mGBA can emulate other hardware. Only the Game Boy family's native cadence opts in.
+    if (std::abs(coreFps - 59.7275) < 0.01 && coreSampleRate > 0.0) {
+        if (coreLibraryName == "Gambatte") audioProfile = Audio::Profile::GameBoy;
+        if (coreLibraryName == "mGBA") audioProfile = Audio::Profile::GameBoyAdvance;
+    }
+    fpsSync = std::make_unique<FPSSync>(coreFps, screenRefreshRate, audioProfile != Audio::Profile::Legacy);
+    if (fpsSync->usesExactContentRate()) {
+        LOGI("Handheld audio: %s at %.6f fps, %.0f Hz native audio", coreLibraryName.c_str(), coreFps, coreSampleRate);
+    }
     const auto inputSampleRate = static_cast<int32_t>(std::lround(coreSampleRate * fpsSync->getTimeStretchFactor()));
-    // Keep the original FIFO sizing. Only these cores opt in to correcting the resampler's input rate.
-    const bool correctAudioPacing = coreLibraryName == "Gambatte" || coreLibraryName == "mGBA";
-    audioCoreToBufferRate = correctAudioPacing && inputSampleRate > 0 ? coreSampleRate / inputSampleRate : 0.0;
 
     audio = std::make_unique<Audio>(
         inputSampleRate,
-        system_av_info.timing.fps,
-        preferLowLatencyAudio
+        coreFps,
+        preferLowLatencyAudio,
+        audioProfile
     );
-
-    updateAudioFramePacing();
+    audio->setGameBoySmoothing(smoothGameBoySound);
     updateAudioSampleRateMultiplier();
 
     defaultAspectRatio = findDefaultAspectRatio(system_av_info);
@@ -925,15 +937,17 @@ void LibretroDroid::afterGameLoad() {
         ADPFManager::getInstance().startSession(gettid(), targetDurationNanos);
     }
 
+    coreGameLoaded.store(true, std::memory_order_release);
     notifyMemoryMapChangedHook();
 }
 
 void* LibretroDroid::getCoreMemoryData(unsigned id) {
-    return core ? core->retro_get_memory_data(id) : nullptr;
+    // An initialized core can still be waiting for a ROM to supply its memory regions.
+    return coreGameLoaded.load(std::memory_order_acquire) ? core->retro_get_memory_data(id) : nullptr;
 }
 
 size_t LibretroDroid::getCoreMemorySize(unsigned id) {
-    return core ? core->retro_get_memory_size(id) : 0;
+    return coreGameLoaded.load(std::memory_order_acquire) ? core->retro_get_memory_size(id) : 0;
 }
 
 float LibretroDroid::findDefaultAspectRatio(const retro_system_av_info& system_av_info) {

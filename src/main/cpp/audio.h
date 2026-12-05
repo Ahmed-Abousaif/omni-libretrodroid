@@ -18,32 +18,25 @@
 #ifndef LIBRETRODROID_AUDIO_H
 #define LIBRETRODROID_AUDIO_H
 
-#include <array>
 #include <atomic>
 #include <chrono>
-#include <unistd.h>
+#include <mutex>
 #include <vector>
 #include <oboe/Oboe.h>
 #include <oboe/FifoBuffer.h>
 #include <SoundTouch.h>
 
 #include "resamplers/linearresampler.h"
+#include "resamplers/gameboyfilter.h"
+#include "resamplers/streamresampler.h"
 
 namespace libretrodroid {
 
-class Audio: public oboe::AudioStreamDataCallback, oboe::AudioStreamErrorCallback {
-private:
-    struct AudioLatencySettings {
-        float bufferSizeInVideoFrames;
-        bool useLowLatencyStream;
-    };
-
-    const AudioLatencySettings DEFAULT_LATENCY_SETTINGS { 8.0f, false };
-    const AudioLatencySettings LOW_LATENCY_SETTINGS { 4.5f, true };
-
+class Audio: public oboe::AudioStreamDataCallback {
 public:
-    Audio(int32_t sampleRate, double refreshRate, bool preferLowLatencyAudio);
-    ~Audio() override = default;
+    enum class Profile { Legacy, GameBoy, GameBoyAdvance };
+    Audio(int32_t sampleRate, double refreshRate, bool preferLowLatencyAudio, Profile profile = Profile::Legacy);
+    ~Audio() override;
 
     void start();
     void stop();
@@ -54,22 +47,26 @@ public:
         int32_t numFrames
     ) override;
 
-    void onErrorAfterClose(oboe::AudioStream *oldStream, oboe::Result result) override;
-
-public:
     void write(const int16_t *data, size_t frames);
-    void setPlaybackSpeed(const double newPlaybackSpeed);
-    void setInputRateMultiplier(double multiplier);
+    void setPlaybackSpeed(double speed);
+    void setGameBoySmoothing(bool enabled) { gameBoySmoothing.store(enabled, std::memory_order_relaxed); }
 
 private:
-    static int32_t roundToEven(int32_t x);
+    struct StreamRecovery : oboe::AudioStreamErrorCallback {
+        explicit StreamRecovery(Audio& audio) : owner(&audio) {}
+        void onErrorAfterClose(oboe::AudioStream* oldStream, oboe::Result result) override;
+
+        std::mutex mutex;
+        Audio* owner;
+    };
+
     double computeDynamicBufferConversionFactor(double dt);
-    int32_t computeAudioBufferSize();
     bool initializeStream();
-    std::unique_ptr<Audio::AudioLatencySettings> findBestLatencySettings(bool preferLowLatencyAudio);
-    double computeMaximumLatency() const;
     void updateStretch(size_t frames);
-    void fadeBuffer(int16_t* buffer, int32_t samplesRead, int32_t requestedSamples);
+    void fadeBuffer(int16_t* buffer, int32_t readFrames, int32_t wantedFrames);
+    void initializeHandheldAudio(int32_t outputSampleRate);
+    oboe::DataCallbackResult onHandheldAudioReady(oboe::AudioStream* stream, int16_t* output, int32_t frames);
+    void discardHandheldFrames(int32_t frames);
 
 private:
     const double kp = 0.006;
@@ -77,25 +74,24 @@ private:
     const double maxp = 0.003;
     const double maxi = 0.005;
 
-    LinearResampler resampler;
     std::unique_ptr<oboe::FifoBuffer> fifoBuffer = nullptr;
     std::unique_ptr<int16_t[]> temporaryAudioBuffer = nullptr;
+    int32_t scratchFrames = 0;
 
-    oboe::ManagedStream stream = nullptr;
+    std::shared_ptr<StreamRecovery> recovery;
+    std::shared_ptr<oboe::AudioStream> stream;
     std::unique_ptr<oboe::LatencyTuner> latencyTuner = nullptr;
 
     bool startRequested = false;
-    int32_t inputSampleRate;
-    double contentRefreshRate = 60.0;
+    const int32_t inputSampleRate;
+    const bool useLowLatencyStream;
 
     double baseConversionFactor = 1.0;
-    std::atomic<float> inputRateMultiplier { 1.0f };
 
     double framesToSubmit = 0.0;
     double errorIntegral = 0.0;
 
-    double playbackSpeed = 1.0;
-    double lastPiAdjustment = 0.0;
+    std::atomic<double> playbackSpeed { 1.0 };
 
     std::unique_ptr<soundtouch::SoundTouch> soundTouch;
     std::atomic<bool> stretching { false };
@@ -113,7 +109,32 @@ private:
     bool lowFillActive = false;
     std::chrono::steady_clock::time_point lowFillSince {};
 
-    std::unique_ptr<AudioLatencySettings> audioLatencySettings;
+    struct HandheldState {
+        enum class Phase { Filling, Playing, FadingOut };
+        StreamResampler resampler;
+        GameBoyFilter filter;
+        Phase phase = Phase::Filling;
+        int32_t baseTarget = 0;
+        int32_t target = 0;
+        double secondsPerFrame = 0.0;
+        int64_t playedFrames = 0;
+        int64_t lastUnderrun = -1;
+        int64_t lastGrowth = 0;
+        double smoothedFill = 0.0;
+        double integral = 0.0;
+        double fractionalFrames = 0.0;
+        double speed = 1.0;
+        float gain = 0.0f;
+        int16_t lastLeft = 0;
+        int16_t lastRight = 0;
+        bool trimAfterFade = false;
+        bool smoothing = false;
+    };
+    const Profile profile;
+    std::unique_ptr<HandheldState> handheld;
+    std::atomic<bool> gameBoySmoothing { true };
+    bool handheldStarted = false;
+    std::atomic<bool> resetHandheldAudio { false };
 };
 
 } // namespace libretrodroid

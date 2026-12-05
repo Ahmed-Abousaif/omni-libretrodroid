@@ -28,23 +28,21 @@ typedef std::chrono::duration<long, std::micro> Duration;
 
 class FPSSync {
 public:
-    FPSSync(double contentRefreshRate, double screenRefreshRate);
+    FPSSync(double contentRefreshRate, double screenRefreshRate, bool exactContentRate = false);
     ~FPSSync() { }
 
     void reset();
     unsigned advanceFrames();
     void wait();
     double getTimeStretchFactor();
-    double getAudioPacingRateMultiplier() const;
+    bool usesExactContentRate() const { return exactContentRate; }
     bool usesVSync() const { return useVSync; }
     // Pace in software even when the screen rate matches content. Used when
     // present itself must not block, so a core thread can keep using the queue.
-    // Returns true when the change switches the clock driving the core.
-    bool setSoftwarePace(bool enabled) {
-        const bool pacingChanged = useVSync && softwarePace != enabled;
-        softwarePace = enabled;
-        return pacingChanged;
-    }
+    void setSoftwarePace(bool enabled) { softwarePace = enabled; }
+
+    // The display may call early or miss a refresh. Run only the core frames that are due.
+    unsigned advanceExactFrames(TimePoint now, std::chrono::nanoseconds earlyTolerance = {});
 private:
     bool isDisplayPaced() const { return useVSync && !softwarePace; }
 
@@ -52,6 +50,7 @@ private:
     double contentRefreshRate;
     bool useVSync;
     bool softwarePace = false;
+    const bool exactContentRate;
     const double FPS_TOLERANCE = 5;
 
     const TimePoint MIN_TIME = TimePoint::min();
@@ -59,6 +58,8 @@ private:
 
     TimePoint lastFrame = MIN_TIME;
     Duration sampleInterval;
+    TimePoint nextContentFrame = MIN_TIME;
+    std::chrono::nanoseconds contentInterval;
 };
 
 }

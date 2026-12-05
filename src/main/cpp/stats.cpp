@@ -16,11 +16,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 #ifdef NDEBUG
-std::atomic<bool> g_profilingEnabled{false};
-#else
-std::atomic<bool> g_profilingEnabled{true};
-#endif
-
 bool checkSystemProperty() {
     char prop[PROP_VALUE_MAX] = {0};
     if (__system_property_get("debug.omnidroid.profile", prop) > 0) {
@@ -28,6 +23,11 @@ bool checkSystemProperty() {
     }
     return false;
 }
+
+std::atomic<bool> g_profilingEnabled{checkSystemProperty()};
+#else
+std::atomic<bool> g_profilingEnabled{true};
+#endif
 
 size_t queryProcessRssBytes() {
     FILE* file = fopen("/proc/self/statm", "r");
@@ -54,16 +54,14 @@ size_t queryHeapAllocatedBytes() {
 
 struct State {
     std::mutex mutex;
-    Clock::time_point windowStart = Clock::now();
     Clock::time_point lastLog = Clock::now();
 
     // Audio
-    size_t inputFrames = 0;
-    int32_t underrunFrames = 0;
-    int underrunEvents = 0;
-    double fillPercent = 0.0;
-    int32_t xruns = 0;
-    double piAdjustment = 0.0;
+    std::atomic<size_t> discardedAudioFrames { 0 };
+    // Pack event and frame counts together so each underrun belongs to one sample window.
+    std::atomic<uint64_t> underruns { 0 };
+    std::atomic<double> fillPercent { 0.0 };
+    std::atomic<int32_t> xruns { 0 };
 
     // Frame timings
     double retroRunMsSum = 0.0;
@@ -97,11 +95,6 @@ void logIfDue(State& s) {
     if (elapsedMs < 1000.0) {
         return;
     }
-    double windowSec = std::chrono::duration<double>(now - s.windowStart).count();
-    if (windowSec <= 0.0) {
-        windowSec = 1.0;
-    }
-
     double avgRun = s.steps > 0 ? s.retroRunMsSum / s.steps : 0.0;
     double avgRender = s.steps > 0 ? s.cpuRenderMsSum / s.steps : 0.0;
     double avgGpu = s.gpuSamples > 0 ? s.gpuRenderMsSum / s.gpuSamples : -1.0;
@@ -121,52 +114,38 @@ void logIfDue(State& s) {
     s.latestSnapshot.pipelineCompiles = s.pipelineCompiles;
     s.latestSnapshot.pipelineCompileMs = s.pipelineCompileMsSum;
     s.latestSnapshot.memoryRssBytes = rssBytes;
-    s.latestSnapshot.audioXruns = s.xruns;
-    s.latestSnapshot.audioFillPercent = s.fillPercent;
+    s.latestSnapshot.audioXruns = s.xruns.load(std::memory_order_relaxed);
+    s.latestSnapshot.audioFillPercent = s.fillPercent.load(std::memory_order_relaxed);
     s.latestSnapshot.allocBytesPerFrame = s.steps > 0 ? static_cast<int32_t>(s.heapAllocDeltaSum / s.steps) : 0;
+    const auto underruns = s.underruns.exchange(0, std::memory_order_relaxed);
+    const auto underrunEvents = static_cast<uint32_t>(underruns >> 32);
+    const auto underrunFrames = static_cast<uint32_t>(underruns);
 
-    if (avgGpu >= 0.0) {
-        __android_log_print(
-            ANDROID_LOG_INFO,
-            "OmnidroidStats",
-            "FPS: %5.1f | CPU-Run: %5.2f ms | CPU-Rend: %5.2f ms | GPU: %5.2f ms | Present: %5.2f ms | Drop: %u | Underrun: %d (%d f) | PipeComp: %u (%.1f ms) | RSS: %.1f MB | Alloc: %.1f KB/f",
-            fps,
-            avgRun,
-            avgRender,
-            avgGpu,
-            avgPresent,
-            s.droppedFrames,
-            s.underrunEvents,
-            s.underrunFrames,
-            s.pipelineCompiles,
-            s.pipelineCompileMsSum,
-            rssMb,
-            allocKbPerFrame
-        );
-    } else {
-        __android_log_print(
-            ANDROID_LOG_INFO,
-            "OmnidroidStats",
-            "FPS: %5.1f | CPU-Run: %5.2f ms | CPU-Rend: %5.2f ms | Present: %5.2f ms | Drop: %u | Underrun: %d (%d f) | PipeComp: %u (%.1f ms) | RSS: %.1f MB | Alloc: %.1f KB/f",
-            fps,
-            avgRun,
-            avgRender,
-            avgPresent,
-            s.droppedFrames,
-            s.underrunEvents,
-            s.underrunFrames,
-            s.pipelineCompiles,
-            s.pipelineCompileMsSum,
-            rssMb,
-            allocKbPerFrame
-        );
+    char gpuLabel[40] {};
+    if (avgGpu >= 0.0) std::snprintf(gpuLabel, sizeof(gpuLabel), "GPU: %5.2f ms | ", avgGpu);
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        "OmnidroidStats",
+        "FPS: %5.1f | CPU-Run: %5.2f ms | CPU-Rend: %5.2f ms | %sPresent: %5.2f ms | Drop: %u | Underrun: %u (%u f) | PipeComp: %u (%.1f ms) | RSS: %.1f MB | Alloc: %.1f KB/f",
+        fps,
+        avgRun,
+        avgRender,
+        gpuLabel,
+        avgPresent,
+        s.droppedFrames,
+        underrunEvents,
+        underrunFrames,
+        s.pipelineCompiles,
+        s.pipelineCompileMsSum,
+        rssMb,
+        allocKbPerFrame
+    );
+
+    const auto discarded = s.discardedAudioFrames.exchange(0, std::memory_order_relaxed);
+    if (discarded > 0) {
+        __android_log_print(ANDROID_LOG_INFO, "OmnidroidStats", "Audio frames discarded: %zu", discarded);
     }
-
     s.lastLog = now;
-    s.windowStart = now;
-    s.inputFrames = 0;
-    s.underrunFrames = 0;
-    s.underrunEvents = 0;
     s.steps = 0;
     s.retroRunMsSum = 0.0;
     s.cpuRenderMsSum = 0.0;
@@ -182,13 +161,6 @@ void logIfDue(State& s) {
 } // namespace
 
 bool LRDStats::isProfilingEnabled() {
-    static bool checkedProp = false;
-    if (!checkedProp) {
-        checkedProp = true;
-        if (checkSystemProperty()) {
-            g_profilingEnabled.store(true, std::memory_order_relaxed);
-        }
-    }
     return g_profilingEnabled.load(std::memory_order_relaxed);
 }
 
@@ -196,29 +168,20 @@ void LRDStats::setProfilingEnabled(bool enabled) {
     g_profilingEnabled.store(enabled, std::memory_order_relaxed);
 }
 
-void LRDStats::noteAudioWrite(size_t frames) {
-    if (!isProfilingEnabled()) return;
-    auto& s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    s.inputFrames += frames;
-    logIfDue(s);
+void LRDStats::noteAudioDiscard(size_t frames) {
+    if (frames == 0 || !isProfilingEnabled()) return;
+    state().discardedAudioFrames.fetch_add(frames, std::memory_order_relaxed);
 }
 
 void LRDStats::noteUnderrun(int32_t missingFrames) {
     if (!isProfilingEnabled()) return;
-    auto& s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    s.underrunEvents += 1;
-    s.underrunFrames += missingFrames;
+    state().underruns.fetch_add((uint64_t{1} << 32) + missingFrames, std::memory_order_relaxed);
 }
 
-void LRDStats::noteAudioState(double fillPercent, int32_t xruns, double piAdjustment) {
-    if (!isProfilingEnabled()) return;
+void LRDStats::noteAudioState(double fillPercent, int32_t xruns) {
     auto& s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    s.fillPercent = fillPercent;
-    s.xruns = xruns;
-    s.piAdjustment = piAdjustment;
+    s.fillPercent.store(fillPercent, std::memory_order_relaxed);
+    s.xruns.store(xruns, std::memory_order_relaxed);
 }
 
 void LRDStats::noteStep(double retroRunMs, double presentIntervalMs) {

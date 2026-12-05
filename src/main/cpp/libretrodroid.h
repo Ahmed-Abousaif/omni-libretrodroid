@@ -29,6 +29,8 @@
 #include <memory>
 #include <optional>
 #include <functional>
+#include <atomic>
+#include <array>
 
 #include "log.h"
 #include "core.h"
@@ -164,10 +166,9 @@ public:
 
 private:
     void updateAudioSampleRateMultiplier();
-    void updateAudioFramePacing();
-    void updateVulkanSoftwarePacing();
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
     void afterGameLoad();
+    void flushAudioSamples();
 
 protected:
     static void callback_hw_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -179,8 +180,8 @@ protected:
 
 private:
     unsigned int frameSpeed = 1;
-    double audioCoreToBufferRate = 0.0;
-    bool audioEnabled = true;
+    bool smoothGameBoySound = true;
+    std::atomic<bool> audioEnabled { true };
     bool preferLowLatencyAudio = false;
     bool rumbleEnabled = false;
 
@@ -206,7 +207,10 @@ private:
     std::mutex coreLock;
 
     std::unique_ptr<Core> core;
+    std::atomic<bool> coreGameLoaded { false };
     std::unique_ptr<Audio> audio;
+    std::array<int16_t, 128> pendingAudioSamples;
+    size_t pendingAudioFrames = 0;
     std::unique_ptr<Video> video;
     std::unique_ptr<VulkanRenderer> vulkanRenderer;
     std::unique_ptr<FPSSync> fpsSync;

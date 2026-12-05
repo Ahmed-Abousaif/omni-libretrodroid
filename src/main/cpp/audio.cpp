@@ -25,51 +25,68 @@
 
 namespace libretrodroid {
 
-Audio::Audio(int32_t sampleRate, double refreshRate, bool preferLowLatencyAudio) {
+Audio::Audio(int32_t sampleRate, double refreshRate, bool preferLowLatencyAudio, Profile profile)
+    : recovery(std::make_shared<StreamRecovery>(*this)),
+      inputSampleRate(sampleRate),
+      useLowLatencyStream(preferLowLatencyAudio && oboe::AudioStreamBuilder::isAAudioRecommended()),
+      profile(profile) {
     LOGI("Audio initialization has been called with input sample rate %d", sampleRate);
+    if (sampleRate <= 0 || refreshRate <= 0.0) return;
 
-    contentRefreshRate = refreshRate;
-    inputSampleRate = sampleRate;
-    audioLatencySettings = findBestLatencySettings(preferLowLatencyAudio);
+    const double videoFrames = useLowLatencyStream ? 4.5 : 8.0;
+    const double minimumLatency = useLowLatencyStream ? 24.0 : 48.0;
+    const double maxLatency = std::max(videoFrames * 1000.0 / refreshRate, minimumLatency);
+    LOGI("Average audio latency set to: %f ms", maxLatency * 0.5);
+    const int32_t legacyCapacity = std::max(2, static_cast<int32_t>(sampleRate * maxLatency / 1000.0));
+    const int32_t capacity = profile == Profile::Legacy ? legacyCapacity : std::max(32, legacyCapacity / 2) * 6;
+    fifoBuffer = std::make_unique<oboe::FifoBuffer>(sizeof(int16_t) * 2, capacity);
+    scratchFrames = legacyCapacity;
+    temporaryAudioBuffer = std::make_unique<int16_t[]>(scratchFrames * 2);
+    std::lock_guard lock(recovery->mutex);
     initializeStream();
 }
 
-bool Audio::initializeStream() {
-    LOGI("Using low latency stream: %d", audioLatencySettings->useLowLatencyStream);
+Audio::~Audio() {
+    std::shared_ptr<oboe::AudioStream> oldStream;
+    {
+        // The Oboe error worker may outlive the Audio object and its data callback.
+        std::lock_guard lock(recovery->mutex);
+        recovery->owner = nullptr;
+        oldStream = std::move(stream);
+    }
+    if (oldStream) oldStream->close();
+}
 
-    int32_t audioBufferSize = computeAudioBufferSize();
+bool Audio::initializeStream() {
+    LOGI("Using low latency stream: %d", useLowLatencyStream);
 
     oboe::AudioStreamBuilder builder;
     builder.setChannelCount(2);
     builder.setDirection(oboe::Direction::Output);
     builder.setFormat(oboe::AudioFormat::I16);
     builder.setDataCallback(this);
-    builder.setErrorCallback(this);
+    builder.setErrorCallback(recovery);
     builder.setUsage(oboe::Usage::Game);
     builder.setContentType(oboe::ContentType::Sonification);
 
-    if (audioLatencySettings->useLowLatencyStream) {
+    if (useLowLatencyStream) {
         builder.setPerformanceMode(oboe::PerformanceMode::LowLatency);
         builder.setSharingMode(oboe::SharingMode::Shared);
-    } else {
-        builder.setFramesPerCallback(audioBufferSize / 10);
+    } else if (profile == Profile::Legacy) {
+        builder.setFramesPerCallback(scratchFrames / 5);
     }
 
-    oboe::Result result = builder.openManagedStream(stream);
+    oboe::Result result = builder.openStream(stream);
     if (result == oboe::Result::OK) {
         baseConversionFactor = (double) inputSampleRate / stream->getSampleRate();
-        fifoBuffer = std::make_unique<oboe::FifoBuffer>(2, audioBufferSize);
-        temporaryAudioBuffer = std::unique_ptr<int16_t[]>(new int16_t[audioBufferSize]);
         latencyTuner = std::make_unique<oboe::LatencyTuner>(*stream);
-        soundTouch = std::make_unique<soundtouch::SoundTouch>();
-        soundTouch->setSampleRate(stream->getSampleRate());
-        soundTouch->setChannels(2);
-        soundTouch->setSetting(SETTING_USE_QUICKSEEK, 0);
-        soundTouch->setSetting(SETTING_USE_AA_FILTER, 1);
-        soundTouch->setSetting(SETTING_SEQUENCE_MS, 30);
-        soundTouch->setSetting(SETTING_SEEKWINDOW_MS, 20);
-        soundTouch->setSetting(SETTING_OVERLAP_MS, 10);
-        soundTouch->setTempo(1.0);
+        if (profile != Profile::Legacy) {
+            initializeHandheldAudio(stream->getSampleRate());
+        } else {
+            framesToSubmit = 0.0;
+            errorIntegral = 0.0;
+            fadingIn = true;
+        }
         return true;
     } else {
         LOGE("Failed to create stream. Error: %s", oboe::convertToText(result));
@@ -79,45 +96,26 @@ bool Audio::initializeStream() {
     }
 }
 
-std::unique_ptr<Audio::AudioLatencySettings> Audio::findBestLatencySettings(bool preferLowLatencyAudio) {
-    if (oboe::AudioStreamBuilder::isAAudioRecommended() && preferLowLatencyAudio) {
-        return std::make_unique<AudioLatencySettings>(LOW_LATENCY_SETTINGS);
-    } else {
-        return std::make_unique<AudioLatencySettings>(DEFAULT_LATENCY_SETTINGS);
-    }
-}
-
-int32_t Audio::computeAudioBufferSize() {
-    double maxLatency = computeMaximumLatency();
-    LOGI("Average audio latency set to: %f ms", maxLatency * 0.5);
-    double sampleRateDivisor = 500.0 / maxLatency;
-    return roundToEven(inputSampleRate / sampleRateDivisor);
-}
-
-double Audio::computeMaximumLatency() const {
-    const float minFrames = audioLatencySettings->useLowLatencyStream ? 4.0f : 8.0f;
-    const float videoFrames = std::max(audioLatencySettings->bufferSizeInVideoFrames, minFrames);
-    const double maxLatency = (videoFrames / contentRefreshRate) * 1000.0;
-    const double floorLatency = audioLatencySettings->useLowLatencyStream ? 24.0 : 48.0;
-    return std::max(maxLatency, floorLatency);
-}
-
 void Audio::start() {
+    std::lock_guard lock(recovery->mutex);
     startRequested = true;
+    // On the first start, queued frames are fresh. Only a restart needs to clear stale audio.
+    if (profile != Profile::Legacy) {
+        if (handheldStarted) resetHandheldAudio.store(true, std::memory_order_relaxed);
+        handheldStarted = true;
+    }
     if (stream != nullptr)
         stream->requestStart();
 }
 
 void Audio::stop() {
+    std::lock_guard lock(recovery->mutex);
     startRequested = false;
     if (stream != nullptr)
         stream->requestStop();
 }
 
 void Audio::updateStretch(size_t frames) {
-    if (!soundTouch || inputSampleRate <= 0) {
-        return;
-    }
     const auto now = std::chrono::steady_clock::now();
     if (stretchWindowStart.time_since_epoch().count() == 0) {
         stretchWindowStart = now;
@@ -128,13 +126,22 @@ void Audio::updateStretch(size_t frames) {
         return;
     }
 
-    const double expectedInputRate = inputSampleRate * static_cast<double>(inputRateMultiplier.load(std::memory_order_relaxed));
-    const double ratio = (static_cast<double>(stretchWindowFrames) / elapsed) / expectedInputRate;
+    const double ratio = (static_cast<double>(stretchWindowFrames) / elapsed) / inputSampleRate;
     stretchWindowFrames = 0;
     stretchWindowStart = now;
 
     const bool wantStretch = playbackSpeed < 1.05 && ratio < 0.95;
     if (wantStretch) {
+        if (!soundTouch) {
+            soundTouch = std::make_unique<soundtouch::SoundTouch>();
+            soundTouch->setSampleRate(inputSampleRate);
+            soundTouch->setChannels(2);
+            soundTouch->setSetting(SETTING_USE_QUICKSEEK, 0);
+            soundTouch->setSetting(SETTING_USE_AA_FILTER, 1);
+            soundTouch->setSetting(SETTING_SEQUENCE_MS, 30);
+            soundTouch->setSetting(SETTING_SEEKWINDOW_MS, 20);
+            soundTouch->setSetting(SETTING_OVERLAP_MS, 10);
+        }
         fullSpeedMs = 0.0;
         if (!stretching.load()) {
             soundTouch->clear();
@@ -166,6 +173,11 @@ void Audio::write(const int16_t *data, size_t frames) {
     if (!fifoBuffer || frames == 0) {
         return;
     }
+    if (profile != Profile::Legacy) {
+        const auto written = std::max(0, fifoBuffer->write(data, frames));
+        LRDStats::noteAudioDiscard(frames - written);
+        return;
+    }
     updateStretch(frames);
     if (stretching.load() && soundTouch) {
         stretchInput.resize(frames * 2);
@@ -187,171 +199,110 @@ void Audio::write(const int16_t *data, size_t frames) {
                 float sample = std::clamp(stretchOutput[i], -1.0f, 1.0f);
                 stretchPcm[i] = static_cast<int16_t>(sample * 32767.0f);
             }
-            fifoBuffer->write(stretchPcm.data(), received * 2);
+            fifoBuffer->write(stretchPcm.data(), received);
             if (received < outCapacity) {
                 break;
             }
         }
     } else {
-        fifoBuffer->write(data, frames * 2);
+        fifoBuffer->write(data, frames);
     }
-    LRDStats::noteAudioWrite(frames);
 }
 
-void Audio::setPlaybackSpeed(const double newPlaybackSpeed) {
-    playbackSpeed = newPlaybackSpeed;
+void Audio::setPlaybackSpeed(double speed) {
+    playbackSpeed.store(std::max(1.0, speed), std::memory_order_relaxed);
 }
 
-void Audio::setInputRateMultiplier(double multiplier) {
-    inputRateMultiplier.store(static_cast<float>(multiplier), std::memory_order_relaxed);
-}
+oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream* stream, void* audioData, int32_t frames) {
+    if (frames <= 0) return oboe::DataCallbackResult::Continue;
+    auto* output = static_cast<int16_t*>(audioData);
+    if (profile != Profile::Legacy) return onHandheldAudioReady(stream, output, frames);
 
-oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void *audioData, int32_t numFrames) {
-    double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames);
-    const double pacingMultiplier = inputRateMultiplier.load(std::memory_order_relaxed);
-    double finalConversionFactor = baseConversionFactor * pacingMultiplier * dynamicBufferFactor * playbackSpeed;
-
-    // When using low-latency stream, numFrames is very low (~100) and the dynamic buffer scaling doesn't work with rounding.
-    // By keeping track of the "fractional" frames we can keep the error smaller.
-    framesToSubmit += numFrames * finalConversionFactor;
-    int32_t currentFramesToSubmit = std::round(framesToSubmit);
-    framesToSubmit -= currentFramesToSubmit;
-
-    int32_t requestedSamples = currentFramesToSubmit * 2;
-    int32_t samplesRead = fifoBuffer->readNow(temporaryAudioBuffer.get(), requestedSamples);
-    fadeBuffer(temporaryAudioBuffer.get(), samplesRead, requestedSamples);
-
-    double capacity = fifoBuffer->getBufferCapacityInFrames();
-    double available = fifoBuffer->getFullFramesAvailable();
-    double fillPercent = capacity > 0.0 ? (100.0 * available / capacity) : 0.0;
-    int32_t xruns = 0;
-    auto xrunResult = oboeStream->getXRunCount();
-    if (xrunResult) {
-        xruns = xrunResult.value();
+    const double correction = computeDynamicBufferConversionFactor(0.001 * frames);
+    const double step = baseConversionFactor * correction * playbackSpeed.load(std::memory_order_relaxed);
+    // Big audio bursts at fast-forward can exceed the input scratch buffer.
+    const auto maxOutput = frames * step + 1.0 <= scratchFrames
+        ? frames : std::max(1, static_cast<int32_t>((scratchFrames - 1) / step));
+    for (int32_t done = 0; done < frames;) {
+        const auto count = std::min(maxOutput, frames - done);
+        framesToSubmit += count * step;
+        const auto rounded = std::lround(framesToSubmit);
+        framesToSubmit -= rounded;
+        const auto wanted = static_cast<int32_t>(std::clamp(rounded, 0L, static_cast<long>(scratchFrames)));
+        const auto received = std::max(0, fifoBuffer->read(temporaryAudioBuffer.get(), wanted));
+        fadeBuffer(temporaryAudioBuffer.get(), received, wanted);
+        LinearResampler::resample(temporaryAudioBuffer.get(), wanted, output + done * 2, count);
+        done += count;
     }
-    LRDStats::noteAudioState(fillPercent, xruns, lastPiAdjustment);
-
-    auto outputArray = reinterpret_cast<int16_t *>(audioData);
-    resampler.resample(temporaryAudioBuffer.get(), currentFramesToSubmit, outputArray, numFrames);
-
-    if (!stretching.load()) {
-        latencyTuner->tune();
+    if (LRDStats::isProfilingEnabled()) {
+        const auto xruns = stream->getXRunCount();
+        const double fill = 100.0 * fifoBuffer->getFullFramesAvailable() / fifoBuffer->getBufferCapacityInFrames();
+        LRDStats::noteAudioState(fill, xruns ? xruns.value() : 0);
     }
-
+    if (!stretching.load(std::memory_order_relaxed)) latencyTuner->tune();
     return oboe::DataCallbackResult::Continue;
 }
 
-// To prevent audio buffer overruns or underruns we set up a PI controller. The idea is to run the
-// audio slower when the buffer is empty and faster when it's full.
-void Audio::fadeBuffer(int16_t* buffer, int32_t samplesRead, int32_t requestedSamples) {
-    if (requestedSamples <= 0) {
-        return;
-    }
-    if (samplesRead < 0) {
-        samplesRead = 0;
-    }
-    if (samplesRead >= requestedSamples) {
-        if (samplesRead >= 2) {
-            lastOutputLeft = buffer[samplesRead - 2];
-            lastOutputRight = buffer[samplesRead - 1];
+void Audio::fadeBuffer(int16_t* buffer, int32_t readFrames, int32_t wantedFrames) {
+    if (wantedFrames == 0) return;
+    if (readFrames == wantedFrames && fadingIn) {
+        const auto fadeFrames = std::min(readFrames, 96);
+        for (int32_t i = 0; i < fadeFrames; ++i) {
+            const float gain = static_cast<float>(i + 1) / fadeFrames;
+            buffer[i * 2] = static_cast<int16_t>(buffer[i * 2] * gain);
+            buffer[i * 2 + 1] = static_cast<int16_t>(buffer[i * 2 + 1] * gain);
         }
-        if (fadingIn && samplesRead >= 2) {
-            const int32_t frames = samplesRead / 2;
-            const int32_t fadeFrames = std::min(frames, 96);
-            for (int32_t i = 0; i < fadeFrames; ++i) {
-                const float gain = static_cast<float>(i + 1) / static_cast<float>(fadeFrames);
-                buffer[i * 2] = static_cast<int16_t>(buffer[i * 2] * gain);
-                buffer[i * 2 + 1] = static_cast<int16_t>(buffer[i * 2 + 1] * gain);
-            }
-            fadingIn = false;
+        fadingIn = false;
+    }
+    if (readFrames > 0) {
+        lastOutputLeft = buffer[readFrames * 2 - 2];
+        lastOutputRight = buffer[readFrames * 2 - 1];
+    }
+    if (readFrames < wantedFrames) {
+        const auto missing = wantedFrames - readFrames;
+        LRDStats::noteUnderrun(missing);
+        const auto fadeFrames = std::min(missing, 96);
+        auto* tail = buffer + readFrames * 2;
+        for (int32_t i = 0; i < fadeFrames; ++i) {
+            const float gain = 1.0f - static_cast<float>(i + 1) / fadeFrames;
+            tail[i * 2] = static_cast<int16_t>(lastOutputLeft * gain);
+            tail[i * 2 + 1] = static_cast<int16_t>(lastOutputRight * gain);
         }
-        return;
+        std::fill_n(tail + fadeFrames * 2, (missing - fadeFrames) * 2, int16_t{0});
+        lastOutputLeft = 0;
+        lastOutputRight = 0;
+        fadingIn = true;
     }
-
-    LRDStats::noteUnderrun(requestedSamples - samplesRead);
-    int16_t left = lastOutputLeft;
-    int16_t right = lastOutputRight;
-    if (samplesRead >= 2) {
-        left = buffer[samplesRead - 2];
-        right = buffer[samplesRead - 1];
-    }
-    const int32_t startFrame = samplesRead / 2;
-    const int32_t totalFrames = requestedSamples / 2;
-    const int32_t fadeFrames = std::min(totalFrames - startFrame, 96);
-    for (int32_t frame = startFrame; frame < totalFrames; ++frame) {
-        const int32_t intoFade = frame - startFrame;
-        const float gain = intoFade < fadeFrames
-            ? 1.0f - (static_cast<float>(intoFade + 1) / static_cast<float>(fadeFrames))
-            : 0.0f;
-        buffer[frame * 2] = static_cast<int16_t>(left * gain);
-        buffer[frame * 2 + 1] = static_cast<int16_t>(right * gain);
-    }
-    lastOutputLeft = 0;
-    lastOutputRight = 0;
-    fadingIn = true;
 }
 
+// Adjust consumption against half-full. Bound the integral itself so it can recover after a stall.
 double Audio::computeDynamicBufferConversionFactor(double dt) {
-    if (stretching.load()) {
-        lastPiAdjustment = 0.0;
-        return 1.0;
-    }
-
-    double framesCapacityInBuffer = fifoBuffer->getBufferCapacityInFrames();
-    double framesAvailableInBuffer = fifoBuffer->getFullFramesAvailable();
-    if (framesCapacityInBuffer <= 0.0) {
-        return 1.0;
-    }
-
-    const double fill = framesAvailableInBuffer / framesCapacityInBuffer;
-    const double target = 0.5;
-    double errorMeasure = (target - fill) / target;
-
-    const auto now = std::chrono::steady_clock::now();
-    if (fill < 0.10 || fill > 0.90) {
-        if (fill < 0.10) {
-            if (!lowFillActive) {
-                lowFillActive = true;
-                lowFillSince = now;
-            } else if (std::chrono::duration<double, std::milli>(now - lowFillSince).count() > 100.0) {
-                errorIntegral = 0.0;
-            }
-        } else {
-            lowFillActive = false;
+    if (stretching.load(std::memory_order_relaxed)) return 1.0;
+    const double fill = static_cast<double>(fifoBuffer->getFullFramesAvailable()) / fifoBuffer->getBufferCapacityInFrames();
+    const double error = 1.0 - 2.0 * fill;
+    if (fill < 0.10) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!lowFillActive) {
+            lowFillActive = true;
+            lowFillSince = now;
+        } else if (now - lowFillSince > std::chrono::milliseconds(100)) {
+            errorIntegral = 0.0;
         }
     } else {
         lowFillActive = false;
-        errorIntegral += errorMeasure * dt;
+        if (fill <= 0.90) errorIntegral = std::clamp(errorIntegral + ki * error * dt, -maxi, maxi);
     }
-
-    // Wikipedia states that human ear resolution is around 3.6 Hz within the octave of 1000–2000 Hz.
-    // This changes continuously, so we should try to keep it a very low value.
-    double proportionalAdjustment = std::clamp(kp * errorMeasure, -maxp, maxp);
-
-    // Ki is a lot lower, so it's safe if it exceeds the ear threshold. Hopefully convergence will
-    // be slow enough to be not perceptible. We need to battle test this value.
-    double integralAdjustment = std::clamp(ki * errorIntegral, -maxi, maxi);
-
-    double finalAdjustment = proportionalAdjustment + integralAdjustment;
-    lastPiAdjustment = finalAdjustment;
-
-    return 1.0 - (finalAdjustment);
+    return 1.0 - (std::clamp(kp * error, -maxp, maxp) + errorIntegral);
 }
 
-int32_t Audio::roundToEven(int32_t x) {
-    return (x / 2) * 2;
-}
-
-void Audio::onErrorAfterClose(oboe::AudioStream* oldStream, oboe::Result result) {
-    AudioStreamErrorCallback::onErrorAfterClose(oldStream, result);
+void Audio::StreamRecovery::onErrorAfterClose(oboe::AudioStream* oldStream, oboe::Result result) {
     LOGI("Stream error in oboe::onErrorAfterClose %s", oboe::convertToText(result));
-
-    if (result != oboe::Result::ErrorDisconnected)
-        return;
-
-    initializeStream();
-    if (startRequested) {
-        start();
+    std::lock_guard lock(mutex);
+    if (!owner || owner->stream.get() != oldStream) return;
+    owner->stream.reset();
+    if (result == oboe::Result::ErrorDisconnected && owner->initializeStream() && owner->startRequested) {
+        if (owner->profile != Profile::Legacy) owner->resetHandheldAudio.store(true, std::memory_order_relaxed);
+        owner->stream->requestStart();
     }
 }
 

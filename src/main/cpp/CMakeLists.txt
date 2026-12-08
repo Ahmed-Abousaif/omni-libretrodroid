@@ -72,6 +72,7 @@ add_library(libretrodroid SHARED
         fpssync.cpp
         environment.h
         environment.cpp
+        motionsensors.cpp
         input.h
         input.cpp
         shadermanager.h

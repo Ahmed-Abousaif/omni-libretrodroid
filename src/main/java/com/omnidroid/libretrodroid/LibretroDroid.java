@@ -17,6 +17,10 @@
 
 package com.omnidroid.libretrodroid;
 
+import android.view.View;
+
+import androidx.lifecycle.Lifecycle;
+
 import java.util.List;
 
 public class LibretroDroid {
@@ -149,6 +153,12 @@ public class LibretroDroid {
 
     public static native void onMotionEvent(int port, int motionSource, float xAxis, float yAxis);
     public static native void onTouchEvent(float xAxis, float yAxis);
+
+    public static void enableMotionSensors(View view, Lifecycle lifecycle) {
+        AndroidMotionSensors.bind(view, lifecycle);
+    }
+
+    static native void setMotionSensorProvider(AndroidMotionSensors provider);
 
     public static native void onKeyboardEvent(boolean down, int key, int character, int modifiers);
 

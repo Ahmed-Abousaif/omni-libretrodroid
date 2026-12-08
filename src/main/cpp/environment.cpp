@@ -30,6 +30,7 @@
 #include "environment.h"
 #include "vfs/vfs.h"
 #include "microphone/microphoneinterface.h"
+#include "motionsensors.h"
 #include "vulkan/vulkancontext.h"
 #include "utils/adpf.h"
 #include "textinput/textinput.h"
@@ -390,6 +391,9 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             LOGI("Called RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE");
             ((struct retro_rumble_interface*) data)->set_rumble_state = &callback_set_rumble_state;
             return true;
+
+        case RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE:
+            return getMotionSensorInterface(static_cast<retro_sensor_interface*>(data));
 
         case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
             LOGI("Called RETRO_ENVIRONMENT_GET_LOG_INTERFACE");

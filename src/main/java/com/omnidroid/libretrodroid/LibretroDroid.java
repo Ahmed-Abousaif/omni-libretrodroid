@@ -128,6 +128,7 @@ public class LibretroDroid {
     public static native void setShaderConfig(GLRetroShader shader);
     public static native void setCacheDirectory(String cacheDir);
     public static native void setViewport(float x, float y, float width, float height);
+    public static native float[] setPresentationViewport(float x, float y, float width, float height, boolean stretch);
     public static native void setViewportAlignment(int viewportAlignment);
 
     public static native byte[] serializeState();

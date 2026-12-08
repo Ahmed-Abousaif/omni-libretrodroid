@@ -468,8 +468,9 @@ void VulkanRenderer::updateAspectRatio(float aspectRatio) {
     }
 }
 
-void VulkanRenderer::updateViewport(Rect viewport) {
+void VulkanRenderer::updateViewport(Rect viewport, bool stretch) {
     currentViewport = viewport;
+    stretchViewport = stretch;
     pushConstantsDirty = true;
     isDirtyFlag = true;
 }
@@ -482,7 +483,10 @@ void VulkanRenderer::updateViewportAlignment(unsigned int alignment) {
     }
 }
 
-std::pair<float, float> VulkanRenderer::getRelativePosition(float touchX, float touchY) {
+Rect VulkanRenderer::getContentBounds() const {
+    if (stretchViewport) {
+        return currentViewport;
+    }
     float displayW = static_cast<float>(screenWidth > 0 ? screenWidth : (swapchainExtent.width > 0 ? swapchainExtent.width : 1));
     float displayH = static_cast<float>(screenHeight > 0 ? screenHeight : (swapchainExtent.height > 0 ? swapchainExtent.height : 1));
     if (screenWidth == 0 || screenHeight == 0) {
@@ -517,20 +521,19 @@ std::pair<float, float> VulkanRenderer::getRelativePosition(float touchX, float 
         logicalOffsetY += emptyVerticalSpace;
     }
 
-    float xMin = logicalOffsetX - scaleX;
-    float xMax = logicalOffsetX + scaleX;
-    float yMin = logicalOffsetY - scaleY;
-    float yMax = logicalOffsetY + scaleY;
+    return Rect((logicalOffsetX - scaleX + 1.0f) * 0.5f,
+                (logicalOffsetY - scaleY + 1.0f) * 0.5f, scaleX, scaleY);
+}
 
-    if (xMax <= xMin || yMax <= yMin || touchX < xMin || touchX > xMax || touchY < yMin || touchY > yMax) {
+std::pair<float, float> VulkanRenderer::getRelativePosition(float touchX, float touchY) {
+    auto bounds = getContentBounds();
+    float x = (touchX + 1.0f) * 0.5f - bounds.getX();
+    float y = (touchY + 1.0f) * 0.5f - bounds.getY();
+    if (bounds.getWidth() <= 0 || bounds.getHeight() <= 0 ||
+        x < 0 || y < 0 || x > bounds.getWidth() || y > bounds.getHeight()) {
         return {-10.0f, -10.0f};
     }
-
-    float relativeX = std::clamp((touchX - xMin) / (xMax - xMin), 0.0f, 1.0f);
-    float relativeY = std::clamp((touchY - yMin) / (yMax - yMin), 0.0f, 1.0f);
-
-    LOGD("Vulkan computed relative touch position: %.2f, %.2f", relativeX, relativeY);
-    return {relativeX, relativeY};
+    return {x / bounds.getWidth(), y / bounds.getHeight()};
 }
 
 bool VulkanRenderer::createSwapchain() {
@@ -1088,42 +1091,11 @@ bool VulkanRenderer::createSyncObjects() {
 }
 
 void VulkanRenderer::recomputePushConstants() {
-    // Calculate display dimensions in user logical space
-    float displayW = static_cast<float>(screenWidth > 0 ? screenWidth : swapchainExtent.width);
-    float displayH = static_cast<float>(screenHeight > 0 ? screenHeight : swapchainExtent.height);
-    if (screenWidth == 0 || screenHeight == 0) {
-        if (currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) {
-            displayW = static_cast<float>(swapchainExtent.height);
-            displayH = static_cast<float>(swapchainExtent.width);
-        }
-    }
-
-    float targetAspect = currentAspectRatio > 0.0f ? currentAspectRatio : (4.0f / 3.0f);
-
-    float vpW = displayW * currentViewport.getWidth();
-    float vpH = displayH * currentViewport.getHeight();
-    float vpAspect = vpW / (vpH > 0.0f ? vpH : 1.0f);
-
-    float scaleX = currentViewport.getWidth();
-    float scaleY = currentViewport.getHeight();
-
-    if (targetAspect > vpAspect) {
-        // Content is wider than viewport: letterbox vertically
-        scaleY *= (vpAspect / targetAspect);
-    } else {
-        // Content is taller than viewport: pillarbox horizontally
-        scaleX *= (targetAspect / vpAspect);
-    }
-
-    float logicalOffsetX = (currentViewport.getX() * 2.0f) - (1.0f - currentViewport.getWidth());
-    float logicalOffsetY = (currentViewport.getY() * 2.0f) - (1.0f - currentViewport.getHeight());
-
-    float emptyVerticalSpace = currentViewport.getHeight() - scaleY;
-    if (viewportAlignment == 1 /* V_ALIGN_TOP */) {
-        logicalOffsetY -= emptyVerticalSpace;
-    } else if (viewportAlignment == 2 /* V_ALIGN_BOTTOM */) {
-        logicalOffsetY += emptyVerticalSpace;
-    }
+    auto bounds = getContentBounds();
+    float scaleX = bounds.getWidth();
+    float scaleY = bounds.getHeight();
+    float logicalOffsetX = bounds.getX() * 2.0f + scaleX - 1.0f;
+    float logicalOffsetY = bounds.getY() * 2.0f + scaleY - 1.0f;
 
     float cosTheta = 1.0f;
     float sinTheta = 0.0f;

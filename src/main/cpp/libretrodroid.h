@@ -63,7 +63,7 @@ public:
     LibretroDroid(LibretroDroid const&) = delete;
     void operator=(LibretroDroid const&) = delete;
 
-    void setViewport(Rect viewportRect);
+    Rect setViewport(Rect viewportRect, bool stretch = false);
 
 private:
     LibretroDroid() {}
@@ -191,6 +191,7 @@ private:
 
     Rect viewportRect = Rect(0.0F, 0.0F, 1.0F, 1.0F);
     unsigned int viewportAlignment = V_ALIGN_CENTER;
+    bool stretchViewport = false;
     std::string cacheDirectory;
     float screenRefreshRate = 60.0;
     int openglESVersion = 2;

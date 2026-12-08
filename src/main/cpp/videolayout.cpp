@@ -54,10 +54,12 @@ void VideoLayout::updateForegroundVertices() {
 
     float scaleX = viewportRect.getWidth();
     float scaleY = viewportRect.getHeight();
-    if (contentAspect > screenAspect) {
-        scaleY *= screenAspect / contentAspect;
-    } else {
-        scaleX *= contentAspect / screenAspect;
+    if (!stretchViewport) {
+        if (contentAspect > screenAspect) {
+            scaleY *= screenAspect / contentAspect;
+        } else {
+            scaleX *= contentAspect / screenAspect;
+        }
     }
 
     float viewportXOffset = (viewportRect.getX() * 2.0f) - (1.0F - viewportRect.getWidth());
@@ -177,7 +179,7 @@ void libretrodroid::VideoLayout::updateScreenSize(unsigned int width,unsigned in
     updateBuffers();
 }
 
-void libretrodroid::VideoLayout::updateViewportSize(Rect viewport) {
+void libretrodroid::VideoLayout::updateViewportSize(Rect viewport, bool stretch) {
     LOGD(
         "Updating viewport size: (%f, %f, %f, %f)",
         viewport.getX(),
@@ -187,6 +189,7 @@ void libretrodroid::VideoLayout::updateViewportSize(Rect viewport) {
     );
 
     this->viewportRect = viewport;
+    this->stretchViewport = stretch;
     updateBuffers();
 }
 
@@ -205,30 +208,15 @@ void VideoLayout::updateRotation(float rotation) {
 }
 
 std::pair<float, float> VideoLayout::getRelativePosition(float touchX, float touchY) {
-    float xMin = std::numeric_limits<float>::max();
-    float xMax = std::numeric_limits<float>::lowest();
-    float yMin = std::numeric_limits<float>::max();
-    float yMax = std::numeric_limits<float>::lowest();
-
-    for (size_t i = 0; i < foregroundVertices.size(); i += 2) {
-        float x = foregroundVertices[i];
-        float y = foregroundVertices[i + 1];
-        xMin = std::min(xMin, x);
-        xMax = std::max(xMax, x);
-        yMin = std::min(yMin, -y);
-        yMax = std::max(yMax, -y);
-    }
-
-    if (touchX < xMin || touchX > xMax || touchY < yMin || touchY > yMax) {
+    auto bounds = getTouchBounds();
+    float x = (touchX + 1.0f) * 0.5f - bounds.getX();
+    float y = (touchY + 1.0f) * 0.5f - bounds.getY();
+    if (bounds.getWidth() <= 0 || bounds.getHeight() <= 0 ||
+        x < 0 || y < 0 || x > bounds.getWidth() || y > bounds.getHeight()) {
         return {-10.0f, -10.0f};
     }
 
-    float relativeX = (touchX - xMin) / (xMax - xMin);
-    float relativeY = (touchY - yMin) / (yMax - yMin);
-
-    LOGD("Computed relative touch position: %.2f, %.2f", relativeX, relativeY);
-
-    return {relativeX, relativeY};
+    return {x / bounds.getWidth(), y / bounds.getHeight()};
 }
 
 void VideoLayout::updateRelativeForegroundBounds() {
@@ -256,6 +244,12 @@ void VideoLayout::updateRelativeForegroundBounds() {
         relativeForegroundBounds[2],
         relativeForegroundBounds[3]
     );
+}
+
+Rect VideoLayout::getTouchBounds() const {
+    const auto& bounds = relativeForegroundBounds;
+    float top = bottomLeftOrigin ? 1.0f - bounds[3] : bounds[1];
+    return Rect(bounds[0], top, bounds[2] - bounds[0], bounds[3] - bounds[1]);
 }
 
 }

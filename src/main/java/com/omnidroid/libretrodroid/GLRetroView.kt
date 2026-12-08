@@ -72,6 +72,13 @@ class GLRetroView(
         LibretroDroid.setViewportAlignment(value.value)
     }
 
+    fun applyPresentationViewport(rect: RectF, stretch: Boolean, onApplied: (FloatArray) -> Unit) {
+        queueEvent {
+            val bounds = LibretroDroid.setPresentationViewport(rect.left, rect.top, rect.width(), rect.height(), stretch)
+            post { onApplied(bounds) }
+        }
+    }
+
     private val openGLESVersion: Int
 
     private var isGameLoaded = false
@@ -142,7 +149,7 @@ class GLRetroView(
                 normalizeTouchCoordinates(event.x, event.y)
             }
 
-            MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 TOUCH_EVENT_OUTSIDE
             }
 
@@ -150,7 +157,7 @@ class GLRetroView(
         }
 
         if (position != null) {
-            LibretroDroid.onTouchEvent(position.x, position.y)
+            queueEvent { LibretroDroid.onTouchEvent(position.x, position.y) }
         }
 
         return true

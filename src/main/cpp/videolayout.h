@@ -36,7 +36,7 @@ public:
 
     void updateScreenSize(unsigned screenWidth, unsigned screenHeight);
 
-    void updateViewportSize(Rect viewportRect);
+    void updateViewportSize(Rect viewportRect, bool stretch = false);
 
     void updateViewportAlignment(unsigned int viewportAlignment);
 
@@ -53,6 +53,7 @@ public:
     int getScreenHeight() { return screenHeight; }
 
     std::pair<float, float> getRelativePosition(float touchX, float touchY);
+    Rect getTouchBounds() const;
 
 private:
     void updateBuffers();
@@ -155,6 +156,7 @@ private:
     float rotation = 0.0F;
     float aspectRatio = 1;
     Rect viewportRect = Rect(0.0F, 0.0F, 1.0F, 1.0F);
+    bool stretchViewport = false;
 
     unsigned screenWidth = 0;
     unsigned screenHeight = 0;

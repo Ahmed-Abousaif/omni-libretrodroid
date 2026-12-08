@@ -71,7 +71,7 @@ public:
 
     void updateAspectRatio(float aspectRatio);
     void updateScreenSize(unsigned screenWidth, unsigned screenHeight);
-    void updateViewportSize(Rect viewportRect);
+    void updateViewportSize(Rect viewportRect, bool stretch);
     void updateViewportAlignment(unsigned int viewportAlignment);
     void updateRendererSize(unsigned width, unsigned height);
     void updateRotation(float rotation);

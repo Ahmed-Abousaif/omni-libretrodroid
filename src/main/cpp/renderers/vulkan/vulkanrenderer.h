@@ -144,7 +144,8 @@ public:
 
     void updateScreenSize(uint32_t width, uint32_t height);
     void updateAspectRatio(float aspectRatio);
-    void updateViewport(Rect viewport);
+    void updateViewport(Rect viewport, bool stretch = false);
+    Rect getContentBounds() const;
     void updateViewportAlignment(unsigned int alignment);
     // MAILBOX is used when FPSSync is pacing, or when present must not block the queue.
     void setAllowMailbox(bool allow);
@@ -210,6 +211,7 @@ private:
     uint32_t screenHeight = 0;
     float currentAspectRatio = 4.0f / 3.0f;
     Rect currentViewport = Rect(0.0f, 0.0f, 1.0f, 1.0f);
+    bool stretchViewport = false;
     unsigned int viewportAlignment = 0;
 
     VkSurfaceTransformFlagBitsKHR currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;

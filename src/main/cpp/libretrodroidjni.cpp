@@ -708,6 +708,18 @@ JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setViewpor
     LibretroDroid::getInstance().setViewport(Rect(x, y, width, height));
 }
 
+JNIEXPORT jfloatArray JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setPresentationViewport(
+    JNIEnv* env, jclass obj, jfloat x, jfloat y, jfloat width, jfloat height, jboolean stretch
+) {
+    Rect bounds = LibretroDroid::getInstance().setViewport(Rect(x, y, width, height), stretch);
+    const jfloat edges[] = {
+        bounds.getX(), bounds.getY(), bounds.getX() + bounds.getWidth(), bounds.getY() + bounds.getHeight()
+    };
+    jfloatArray result = env->NewFloatArray(4);
+    if (result != nullptr) env->SetFloatArrayRegion(result, 0, 4, edges);
+    return result;
+}
+
 JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setViewportAlignment(
         JNIEnv* env,
         jclass obj,

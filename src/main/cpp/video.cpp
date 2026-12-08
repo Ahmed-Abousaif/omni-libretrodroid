@@ -347,8 +347,8 @@ void Video::updateScreenSize(unsigned width, unsigned height) {
     videoLayout.updateScreenSize(width, height);
 }
 
-void Video::updateViewportSize(Rect viewportRect) {
-    videoLayout.updateViewportSize(viewportRect);
+void Video::updateViewportSize(Rect viewportRect, bool stretch) {
+    videoLayout.updateViewportSize(viewportRect, stretch);
 }
 
 void Video::updateViewportAlignment(unsigned int viewportAlignment) {

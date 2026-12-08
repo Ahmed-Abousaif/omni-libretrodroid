@@ -265,7 +265,7 @@ void LibretroDroid::onSurfaceCreated() {
         auto shaders = ShaderManager::getShader(fragmentShaderConfig);
         vulkanRenderer->setLinearFiltering(shaders.linearTexture);
         vulkanRenderer->updateAspectRatio(getAspectRatio());
-        vulkanRenderer->updateViewport(viewportRect);
+        vulkanRenderer->updateViewport(viewportRect, stretchViewport);
         vulkanRenderer->updateViewportAlignment(viewportAlignment);
 
         if (!VulkanContext::getInstance().isContextResetCalled()) {
@@ -308,6 +308,7 @@ void LibretroDroid::onSurfaceCreated() {
     );
 
     video = std::unique_ptr<Video>(newVideo);
+    video->updateViewportSize(viewportRect, stretchViewport);
 
     if (Environment::getInstance().getHwContextReset() != nullptr) {
         Environment::getInstance().getHwContextReset()();
@@ -559,6 +560,8 @@ void LibretroDroid::destroy() {
     }
 
     video = nullptr;
+    viewportRect = Rect(0.0f, 0.0f, 1.0f, 1.0f);
+    stretchViewport = false;
     core = nullptr;
     rumble = nullptr;
     fpsSync = nullptr;
@@ -965,15 +968,19 @@ void LibretroDroid::handleRumbleUpdates(const std::function<void(int, float, flo
     }
 }
 
-void LibretroDroid::setViewport(Rect viewportRect) {
+Rect LibretroDroid::setViewport(Rect viewportRect, bool stretch) {
     this->viewportRect = viewportRect;
+    this->stretchViewport = stretch;
 
     if (video != nullptr) {
-        video->updateViewportSize(viewportRect);
+        video->updateViewportSize(viewportRect, stretch);
+        return video->getLayout().getTouchBounds();
     }
     if (vulkanRenderer != nullptr) {
-        vulkanRenderer->updateViewport(viewportRect);
+        vulkanRenderer->updateViewport(viewportRect, stretch);
+        return vulkanRenderer->getContentBounds();
     }
+    return viewportRect;
 }
 
 void LibretroDroid::setViewportAlignment(unsigned int viewportAlignment) {

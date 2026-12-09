@@ -193,83 +193,8 @@ void Video::renderFrame() {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
 
-    glViewport(0, 0, videoLayout.getScreenWidth(), videoLayout.getScreenHeight());
-
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    if (immersiveModeEnabled && renderer->getTexture() != 0) {
-        immersiveMode.renderBackground(
-            videoLayout.getScreenWidth(),
-            videoLayout.getScreenHeight(),
-            videoLayout.getBackgroundVertices(),
-            videoLayout.getRelativeForegroundBounds(),
-            videoLayout.getFramebufferVertices().data(),
-            renderer->getTexture()
-        );
-        if (vao != 0) {
-            glBindVertexArray(vao);
-        }
-    }
-
-    updateProgram();
-    for (int i = 0; i < shadersChain.size(); ++i) {
-        auto shader = shadersChain[i];
-        auto passData = renderer->getPassData(i);
-        auto isLastPass = i == shadersChain.size() - 1;
-
-        glBindFramebuffer(GL_FRAMEBUFFER, passData.framebuffer.value_or(0));
-
-        glViewport(
-            0,
-            0,
-            passData.width.value_or(videoLayout.getScreenWidth()),
-            passData.height.value_or(videoLayout.getScreenHeight())
-        );
-
-        glUseProgram(shader.gProgram);
-
-        auto vertices = isLastPass ? videoLayout.getForegroundVertices() : videoLayout.getFramebufferVertices();
-        glBindBuffer(GL_ARRAY_BUFFER, vboPosition);
-        glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STREAM_DRAW);
-        glVertexAttribPointer(shader.gvPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
-        glEnableVertexAttribArray(shader.gvPositionHandle);
-
-        auto coordinates = videoLayout.getTextureCoordinates();
-        glBindBuffer(GL_ARRAY_BUFFER, vboCoordinate);
-        glBufferData(GL_ARRAY_BUFFER, coordinates.size() * sizeof(float), coordinates.data(), GL_STREAM_DRAW);
-        glVertexAttribPointer(shader.gvCoordinateHandle, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
-        glEnableVertexAttribArray(shader.gvCoordinateHandle);
-
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, renderer->getTexture());
-        glUniform1i(shader.gTextureHandle, 0);
-
-        if (shader.gPreviousPassTextureHandle != -1 && passData.texture.has_value()) {
-            glActiveTexture(GL_TEXTURE0 + 1);
-            glBindTexture(GL_TEXTURE_2D, passData.texture.value());
-            glUniform1i(shader.gPreviousPassTextureHandle, 1);
-        }
-
-        glUniform2f(shader.gTextureSizeHandle, getTextureWidth(), getTextureHeight());
-
-        glUniform1f(shader.gScreenDensityHandle, getScreenDensity());
-
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-
-        glDisableVertexAttribArray(shader.gvPositionHandle);
-        glDisableVertexAttribArray(shader.gvCoordinateHandle);
-
-        if (shader.gPreviousPassTextureHandle != -1 && passData.texture.has_value()) {
-            glActiveTexture(GL_TEXTURE0 + 1);
-            glBindTexture(GL_TEXTURE_2D, 0);
-        }
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-
-        glUseProgram(0);
-    }
+    drawOutput(videoLayout, immersiveModeEnabled);
+    renderSecondaryOutput();
 
     // Clean up frontend vertex array
     if (vao != 0) {
@@ -324,8 +249,201 @@ void Video::renderFrame() {
     }
 }
 
-float Video::getScreenDensity() {
-    return std::min(videoLayout.getScreenWidth() / getTextureWidth(), videoLayout.getScreenHeight() / getTextureHeight());
+void Video::drawOutput(VideoLayout& layout, bool drawBackground) {
+    glViewport(0, 0, layout.getScreenWidth(), layout.getScreenHeight());
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    if (drawBackground && renderer->getTexture() != 0) {
+        immersiveMode.renderBackground(
+            layout.getScreenWidth(),
+            layout.getScreenHeight(),
+            layout.getBackgroundVertices(),
+            layout.getRelativeForegroundBounds(),
+            layout.getFramebufferVertices().data(),
+            renderer->getTexture()
+        );
+        if (vao != 0) {
+            glBindVertexArray(vao);
+        }
+    }
+
+    updateProgram();
+    for (int i = 0; i < shadersChain.size(); ++i) {
+        auto shader = shadersChain[i];
+        auto passData = renderer->getPassData(i);
+        auto isLastPass = i == shadersChain.size() - 1;
+
+        glBindFramebuffer(GL_FRAMEBUFFER, passData.framebuffer.value_or(0));
+
+        glViewport(
+            0,
+            0,
+            passData.width.value_or(layout.getScreenWidth()),
+            passData.height.value_or(layout.getScreenHeight())
+        );
+
+        glUseProgram(shader.gProgram);
+
+        auto vertices = isLastPass ? layout.getForegroundVertices() : layout.getFramebufferVertices();
+        glBindBuffer(GL_ARRAY_BUFFER, vboPosition);
+        glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STREAM_DRAW);
+        glVertexAttribPointer(shader.gvPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
+        glEnableVertexAttribArray(shader.gvPositionHandle);
+
+        auto coordinates = layout.getTextureCoordinates();
+        glBindBuffer(GL_ARRAY_BUFFER, vboCoordinate);
+        glBufferData(GL_ARRAY_BUFFER, coordinates.size() * sizeof(float), coordinates.data(), GL_STREAM_DRAW);
+        glVertexAttribPointer(shader.gvCoordinateHandle, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
+        glEnableVertexAttribArray(shader.gvCoordinateHandle);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, renderer->getTexture());
+        glUniform1i(shader.gTextureHandle, 0);
+
+        if (shader.gPreviousPassTextureHandle != -1 && passData.texture.has_value()) {
+            glActiveTexture(GL_TEXTURE0 + 1);
+            glBindTexture(GL_TEXTURE_2D, passData.texture.value());
+            glUniform1i(shader.gPreviousPassTextureHandle, 1);
+        }
+
+        glUniform2f(shader.gTextureSizeHandle, getTextureWidth(), getTextureHeight());
+
+        glUniform1f(shader.gScreenDensityHandle, getScreenDensity(layout));
+
+        const bool clip = isLastPass && layout.isCropped();
+        if (clip) {
+            auto box = layout.getScissorBox();
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(box[0], box[1], box[2], box[3]);
+        }
+
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        if (clip) {
+            glDisable(GL_SCISSOR_TEST);
+        }
+
+        glDisableVertexAttribArray(shader.gvPositionHandle);
+        glDisableVertexAttribArray(shader.gvCoordinateHandle);
+
+        if (shader.gPreviousPassTextureHandle != -1 && passData.texture.has_value()) {
+            glActiveTexture(GL_TEXTURE0 + 1);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        glUseProgram(0);
+    }
+}
+
+void Video::renderSecondaryOutput() {
+    if (secondarySurface == EGL_NO_SURFACE) return;
+
+    EGLContext context = eglGetCurrentContext();
+    EGLSurface draw = eglGetCurrentSurface(EGL_DRAW);
+    EGLSurface read = eglGetCurrentSurface(EGL_READ);
+    if (!eglMakeCurrent(secondaryDisplay, secondarySurface, secondarySurface, context)) {
+        LOGE("Secondary output: eglMakeCurrent failed (0x%x), dropping it", eglGetError());
+        releaseSecondaryOutput();
+        eglMakeCurrent(secondaryDisplay, draw, read, context);
+        return;
+    }
+
+    EGLint width = 0;
+    EGLint height = 0;
+    eglQuerySurface(secondaryDisplay, secondarySurface, EGL_WIDTH, &width);
+    eglQuerySurface(secondaryDisplay, secondarySurface, EGL_HEIGHT, &height);
+    if (width > 0 && height > 0) {
+        if (width != secondaryLayout.getScreenWidth() || height != secondaryLayout.getScreenHeight()) {
+            secondaryLayout.updateScreenSize(width, height);
+        }
+        drawOutput(secondaryLayout, false);
+        if (!eglSwapBuffers(secondaryDisplay, secondarySurface)) {
+            EGLint error = eglGetError();
+            if (error == EGL_BAD_SURFACE || error == EGL_BAD_NATIVE_WINDOW || error == EGL_CONTEXT_LOST) {
+                LOGE("Secondary output: eglSwapBuffers failed (0x%x), dropping it", error);
+                eglMakeCurrent(secondaryDisplay, draw, read, context);
+                releaseSecondaryOutput();
+                return;
+            }
+        }
+    }
+
+    eglMakeCurrent(secondaryDisplay, draw, read, context);
+}
+
+void Video::releaseSecondaryOutput() {
+    if (secondarySurface != EGL_NO_SURFACE) {
+        eglDestroySurface(secondaryDisplay, secondarySurface);
+        secondarySurface = EGL_NO_SURFACE;
+    }
+    if (secondaryWindow != nullptr) {
+        ANativeWindow_release(secondaryWindow);
+        secondaryWindow = nullptr;
+    }
+}
+
+void Video::updateSecondaryOutput(ANativeWindow* window, Rect crop) {
+    secondaryLayout.updateSourceCrop(crop);
+    isDirty = true;
+    if (window == secondaryWindow) return;
+    releaseSecondaryOutput();
+    if (window == nullptr) return;
+
+    EGLDisplay display = eglGetCurrentDisplay();
+    EGLContext context = eglGetCurrentContext();
+    if (display == EGL_NO_DISPLAY || context == EGL_NO_CONTEXT) {
+        LOGE("Secondary output: no current EGL context");
+        return;
+    }
+
+    EGLint configId = 0;
+    eglQueryContext(display, context, EGL_CONFIG_ID, &configId);
+    const EGLint attributes[] = { EGL_CONFIG_ID, configId, EGL_NONE };
+    EGLConfig config = nullptr;
+    EGLint count = 0;
+    if (!eglChooseConfig(display, attributes, &config, 1, &count) || count < 1) {
+        LOGE("Secondary output: could not find EGL config %d", configId);
+        return;
+    }
+
+    EGLint format = 0;
+    if (eglGetConfigAttrib(display, config, EGL_NATIVE_VISUAL_ID, &format)) {
+        ANativeWindow_setBuffersGeometry(window, 0, 0, format);
+    }
+
+    EGLSurface surface = eglCreateWindowSurface(display, config, window, nullptr);
+    if (surface == EGL_NO_SURFACE) {
+        LOGE("Secondary output: eglCreateWindowSurface failed (0x%x)", eglGetError());
+        return;
+    }
+
+    // Never let the second screen's vsync hold back the main one.
+    EGLSurface draw = eglGetCurrentSurface(EGL_DRAW);
+    EGLSurface read = eglGetCurrentSurface(EGL_READ);
+    if (eglMakeCurrent(display, surface, surface, context)) {
+        eglSwapInterval(display, 0);
+        eglMakeCurrent(display, draw, read, context);
+    }
+
+    ANativeWindow_acquire(window);
+    secondaryWindow = window;
+    secondarySurface = surface;
+    secondaryDisplay = display;
+    LOGI("Secondary output attached");
+}
+
+void Video::updateSourceCrop(Rect crop) {
+    videoLayout.updateSourceCrop(crop);
+    isDirty = true;
+}
+
+float Video::getScreenDensity(VideoLayout& layout) {
+    return std::min(layout.getScreenWidth() / getTextureWidth(), layout.getScreenHeight() / getTextureHeight());
 }
 
 float Video::getTextureWidth() {
@@ -362,6 +480,7 @@ void Video::updateRendererSize(unsigned int width, unsigned int height) {
 
 void Video::updateRotation(float rotation) {
     videoLayout.updateRotation(rotation);
+    secondaryLayout.updateRotation(rotation);
 }
 
 Video::Video(
@@ -379,7 +498,8 @@ Video::Video(
     skipDuplicateFrames(skipDuplicateFrames),
     immersiveModeEnabled(immersiveModeEnabled),
     immersiveMode(immersiveModeConfig),
-    videoLayout(bottomLeftOrigin, rotation, viewportRect, viewportAlignment) {
+    videoLayout(bottomLeftOrigin, rotation, viewportRect, viewportAlignment),
+    secondaryLayout(bottomLeftOrigin, rotation, Rect(0.0F, 0.0F, 1.0F, 1.0F), V_ALIGN_CENTER) {
 
     printGLString("Version", GL_VERSION);
     printGLString("Vendor", GL_VENDOR);
@@ -401,6 +521,7 @@ Video::Video(
 }
 
 Video::~Video() {
+    releaseSecondaryOutput();
     if (vao) glDeleteVertexArrays(1, &vao);
     if (vboPosition) glDeleteBuffers(1, &vboPosition);
     if (vboCoordinate) glDeleteBuffers(1, &vboCoordinate);
@@ -436,6 +557,7 @@ void Video::initializeRenderer(RenderingOptions renderingOptions) {
 
 void Video::updateAspectRatio(float aspectRatio) {
     videoLayout.updateAspectRatio(aspectRatio);
+    secondaryLayout.updateAspectRatio(aspectRatio);
 }
 
 } //namespace libretrodroid

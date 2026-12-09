@@ -135,6 +135,20 @@ public class LibretroDroid {
     public static native float[] setPresentationViewport(float x, float y, float width, float height, boolean stretch);
     public static native void setViewportAlignment(int viewportAlignment);
 
+    /**
+     * Dual-screen split. The main surface shows the primary crop of each frame; when
+     * {@code secondarySurface} is not null it also shows the secondary crop. Crops are
+     * normalized to the frame with a top-left origin; pass 0, 0, 1, 1 for the whole frame.
+     */
+    public static native void setDualScreenOutputs(
+        float primaryX, float primaryY, float primaryWidth, float primaryHeight,
+        android.view.Surface secondarySurface,
+        float secondaryX, float secondaryY, float secondaryWidth, float secondaryHeight
+    );
+
+    /** Touch on the secondary surface, normalized to its picture. Values outside 0..1 release. */
+    public static native void onSecondaryTouchEvent(float x, float y);
+
     public static native byte[] serializeState();
     public static native boolean unserializeState(byte[] state);
 

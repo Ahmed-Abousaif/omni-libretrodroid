@@ -151,6 +151,15 @@ public:
 
     void setViewportAlignment(unsigned int viewportAlignment);
 
+    /**
+     * Dual-screen split: the main surface shows [primaryCrop] of each frame and [secondaryWindow]
+     * (if any) shows [secondaryCrop]. Crops are normalized with a top-left origin. Takes over the
+     * window reference. Thread-safe; applied on the render thread.
+     */
+    void setDualScreenOutputs(Rect primaryCrop, ANativeWindow* secondaryWindow, Rect secondaryCrop);
+    /** Touch on the secondary output, normalized to its picture; outside [0, 1] releases. */
+    void onSecondaryTouchEvent(float x, float y);
+
     void resetGlobalVariables();
 
     void* getCoreMemoryData(unsigned id);
@@ -165,6 +174,7 @@ public:
     uintptr_t handleGetCurrentFrameBuffer();
 
 private:
+    void applyDualScreenOutputs();
     void updateAudioSampleRateMultiplier();
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
     void afterGameLoad();
@@ -190,6 +200,12 @@ private:
     ShaderManager::Config fragmentShaderConfig = ShaderManager::Config {
         ShaderManager::Type::SHADER_DEFAULT, { }
     };
+
+    std::mutex outputsLock;
+    bool outputsDirty = false;
+    Rect primaryCrop = Rect(0.0F, 0.0F, 1.0F, 1.0F);
+    ANativeWindow* secondaryWindow = nullptr;
+    Rect secondaryCrop = Rect(0.0F, 0.0F, 1.0F, 1.0F);
 
     Rect viewportRect = Rect(0.0F, 0.0F, 1.0F, 1.0F);
     unsigned int viewportAlignment = V_ALIGN_CENTER;

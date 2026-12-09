@@ -16,6 +16,10 @@
  */
 
 #include "videolayout.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include "log.h"
 
 namespace libretrodroid {
@@ -50,7 +54,7 @@ void VideoLayout::updateForegroundVertices() {
     float screenW = screenWidth * viewportRect.getWidth();
     float screenH = screenHeight * viewportRect.getHeight();
     float screenAspect = screenW / screenH;
-    float contentAspect = aspectRatio;
+    float contentAspect = aspectRatio * sourceCrop.getWidth() / sourceCrop.getHeight();
 
     float scaleX = viewportRect.getWidth();
     float scaleY = viewportRect.getHeight();
@@ -88,22 +92,33 @@ void VideoLayout::updateForegroundVertices() {
         { +1.0F, bottomLeftOrigin ? +1.0F : -1.0F }
     };
 
-    float rotatedQuad[4][2];
-    for (int i = 0; i < 4; i++) {
-        float u = uv[i][0];
-        float v = uv[i][1];
+    // In this pre-rotation space the frame's top edge is always v = +1 and its left edge
+    // u = -1 (the bottomLeftOrigin flip lives in the uv/texture pairing). Map the cropped
+    // part of the frame onto the visible box and push the rest of the frame outside it.
+    float cropW = sourceCrop.getWidth();
+    float cropH = sourceCrop.getHeight();
+    float frameLeft = -1.0F - 2.0F * sourceCrop.getX() / cropW;
+    float frameRight = frameLeft + 2.0F / cropW;
+    float frameTop = 1.0F + 2.0F * sourceCrop.getY() / cropH;
+    float frameBottom = frameTop - 2.0F / cropH;
 
+    auto place = [&](float u, float v, float* out) {
         float origX = u * scaleX;
         float origY = v * scaleY;
 
         float rawX = origX * cosTheta - origY * sinTheta;
         float rawY = origX * sinTheta + origY * cosTheta;
 
-        float finalX = rawX * factorX + viewportXOffset;
-        float finalY = rawY * factorY - viewportYOffset;
+        out[0] = rawX * factorX + viewportXOffset;
+        out[1] = rawY * factorY - viewportYOffset;
+    };
 
-        rotatedQuad[i][0] = finalX;
-        rotatedQuad[i][1] = finalY;
+    float rotatedQuad[4][2];
+    for (int i = 0; i < 4; i++) {
+        float u = uv[i][0];
+        float v = uv[i][1];
+        place(u, v, &visibleCorners[i * 2]);
+        place(u < 0 ? frameLeft : frameRight, v > 0 ? frameTop : frameBottom, rotatedQuad[i]);
     }
 
     foregroundVertices[0] = rotatedQuad[0][0];
@@ -216,7 +231,42 @@ std::pair<float, float> VideoLayout::getRelativePosition(float touchX, float tou
         return {-10.0f, -10.0f};
     }
 
-    return {x / bounds.getWidth(), y / bounds.getHeight()};
+    return {
+        sourceCrop.getX() + sourceCrop.getWidth() * x / bounds.getWidth(),
+        sourceCrop.getY() + sourceCrop.getHeight() * y / bounds.getHeight()
+    };
+}
+
+void VideoLayout::updateSourceCrop(Rect crop) {
+    if (crop.getWidth() <= 0.0F || crop.getHeight() <= 0.0F) {
+        crop = Rect(0.0F, 0.0F, 1.0F, 1.0F);
+    }
+    sourceCrop = crop;
+    updateBuffers();
+}
+
+bool VideoLayout::isCropped() const {
+    return sourceCrop.getX() != 0.0F || sourceCrop.getY() != 0.0F ||
+           sourceCrop.getWidth() != 1.0F || sourceCrop.getHeight() != 1.0F;
+}
+
+std::array<int, 4> VideoLayout::getScissorBox() const {
+    float xMin = std::numeric_limits<float>::max();
+    float xMax = std::numeric_limits<float>::lowest();
+    float yMin = std::numeric_limits<float>::max();
+    float yMax = std::numeric_limits<float>::lowest();
+    for (size_t i = 0; i < visibleCorners.size(); i += 2) {
+        xMin = std::min(xMin, visibleCorners[i]);
+        xMax = std::max(xMax, visibleCorners[i]);
+        yMin = std::min(yMin, visibleCorners[i + 1]);
+        yMax = std::max(yMax, visibleCorners[i + 1]);
+    }
+    auto toPixel = [](float ndc, unsigned size) {
+        return static_cast<int>(std::lround((std::clamp(ndc, -1.0F, 1.0F) + 1.0F) * 0.5F * size));
+    };
+    int left = toPixel(xMin, screenWidth);
+    int bottom = toPixel(yMin, screenHeight);
+    return { left, bottom, toPixel(xMax, screenWidth) - left, toPixel(yMax, screenHeight) - bottom };
 }
 
 void VideoLayout::updateRelativeForegroundBounds() {
@@ -225,11 +275,11 @@ void VideoLayout::updateRelativeForegroundBounds() {
     float yMin = std::numeric_limits<float>::max();
     float yMax = std::numeric_limits<float>::lowest();
 
-    for (size_t i = 0; i < foregroundVertices.size(); i += 2) {
-        xMin = std::min(xMin, foregroundVertices[i]);
-        xMax = std::max(xMax, foregroundVertices[i]);
-        yMin = std::min(yMin, (bottomLeftOrigin ? 1.0F : -1.0F) * foregroundVertices[i + 1]);
-        yMax = std::max(yMax, (bottomLeftOrigin ? 1.0F : -1.0F) * foregroundVertices[i + 1]);
+    for (size_t i = 0; i < visibleCorners.size(); i += 2) {
+        xMin = std::min(xMin, visibleCorners[i]);
+        xMax = std::max(xMax, visibleCorners[i]);
+        yMin = std::min(yMin, (bottomLeftOrigin ? 1.0F : -1.0F) * visibleCorners[i + 1]);
+        yMax = std::max(yMax, (bottomLeftOrigin ? 1.0F : -1.0F) * visibleCorners[i + 1]);
     }
 
     relativeForegroundBounds[0] = (xMin + 1.0F) / 2.0F;

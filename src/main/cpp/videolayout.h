@@ -42,6 +42,16 @@ public:
 
     void updateRotation(float rotation);
 
+    /**
+     * Shows only [crop] of the frame (normalized, top-left origin), e.g. one screen of a
+     * stacked dual-screen frame. The quad is extended past the visible box and clipped with
+     * [getScissorBox], so multi-pass shader chains keep working on the whole frame.
+     */
+    void updateSourceCrop(Rect crop);
+    bool isCropped() const;
+    /** Visible box in pixels for glScissor: x, y (bottom-left origin), width, height. */
+    std::array<int, 4> getScissorBox() const;
+
     std::array<float, 12>& getForegroundVertices() { return foregroundVertices; }
     std::array<float, 12>& getBackgroundVertices() { return backgroundVertices; }
     std::array<float, 12>& getFramebufferVertices() { return framebufferVertices; }
@@ -145,6 +155,13 @@ private:
         +1.0F,
     };
 
+    std::array<float, 8> visibleCorners = {
+        -1.0F, -1.0F,
+        -1.0F, +1.0F,
+        +1.0F, -1.0F,
+        +1.0F, +1.0F,
+    };
+
     std::array<float, 4> relativeForegroundBounds = {
         +0.0F,
         +0.0F,
@@ -157,6 +174,7 @@ private:
     float aspectRatio = 1;
     Rect viewportRect = Rect(0.0F, 0.0F, 1.0F, 1.0F);
     bool stretchViewport = false;
+    Rect sourceCrop = Rect(0.0F, 0.0F, 1.0F, 1.0F);
 
     unsigned screenWidth = 0;
     unsigned screenHeight = 0;

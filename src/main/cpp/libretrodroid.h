@@ -138,7 +138,7 @@ public:
     bool isRumbleEnabled() const;
     void handleRumbleUpdates(const std::function<void(int, float, float)> &handler);
 
-    void setFrameSpeed(unsigned int speed);
+    void setFrameSpeed(double speed);
 
     void setAudioEnabled(bool enabled);
 
@@ -150,6 +150,15 @@ public:
     void onTrimMemory(int level);
 
     void setViewportAlignment(unsigned int viewportAlignment);
+
+    /**
+     * Dual-screen split: the main surface shows [primaryCrop] of each frame and [secondaryWindow]
+     * (if any) shows [secondaryCrop]. Crops are normalized with a top-left origin. Takes over the
+     * window reference. Thread-safe; applied on the render thread.
+     */
+    void setDualScreenOutputs(Rect primaryCrop, ANativeWindow* secondaryWindow, Rect secondaryCrop);
+    /** Touch on the secondary output, normalized to its picture; outside [0, 1] releases. */
+    void onSecondaryTouchEvent(float x, float y);
 
     void resetGlobalVariables();
 
@@ -165,6 +174,7 @@ public:
     uintptr_t handleGetCurrentFrameBuffer();
 
 private:
+    void applyDualScreenOutputs();
     void updateAudioSampleRateMultiplier();
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
     void afterGameLoad();
@@ -179,7 +189,9 @@ protected:
     static void callback_retro_set_input_poll();
 
 private:
-    unsigned int frameSpeed = 1;
+    // Game speed multiplier. Fractions below 1 skip core frames; frameSpeedRemainder carries the leftover.
+    double frameSpeed = 1.0;
+    double frameSpeedRemainder = 0.0;
     bool smoothGameBoySound = true;
     std::atomic<bool> audioEnabled { true };
     bool preferLowLatencyAudio = false;
@@ -188,6 +200,12 @@ private:
     ShaderManager::Config fragmentShaderConfig = ShaderManager::Config {
         ShaderManager::Type::SHADER_DEFAULT, { }
     };
+
+    std::mutex outputsLock;
+    bool outputsDirty = false;
+    Rect primaryCrop = Rect(0.0F, 0.0F, 1.0F, 1.0F);
+    ANativeWindow* secondaryWindow = nullptr;
+    Rect secondaryCrop = Rect(0.0F, 0.0F, 1.0F, 1.0F);
 
     Rect viewportRect = Rect(0.0F, 0.0F, 1.0F, 1.0F);
     unsigned int viewportAlignment = V_ALIGN_CENTER;

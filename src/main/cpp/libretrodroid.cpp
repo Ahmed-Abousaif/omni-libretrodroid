@@ -20,6 +20,7 @@
 
 #include <EGL/egl.h>
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -267,6 +268,11 @@ void LibretroDroid::onSurfaceCreated() {
         vulkanRenderer->updateAspectRatio(getAspectRatio());
         vulkanRenderer->updateViewport(viewportRect, stretchViewport);
         vulkanRenderer->updateViewportAlignment(viewportAlignment);
+        {
+            std::lock_guard<std::mutex> outputs(outputsLock);
+            outputsDirty = true;
+        }
+        applyDualScreenOutputs();
 
         if (!VulkanContext::getInstance().isContextResetCalled()) {
             if (VulkanContext::getInstance().getContextReset() != nullptr) {
@@ -309,6 +315,11 @@ void LibretroDroid::onSurfaceCreated() {
 
     video = std::unique_ptr<Video>(newVideo);
     video->updateViewportSize(viewportRect, stretchViewport);
+    {
+        std::lock_guard<std::mutex> outputs(outputsLock);
+        outputsDirty = true;
+    }
+    applyDualScreenOutputs();
 
     if (Environment::getInstance().getHwContextReset() != nullptr) {
         Environment::getInstance().getHwContextReset()();
@@ -393,7 +404,8 @@ void LibretroDroid::create(
     immersiveModeEnabled = GLESVersion >= 3 && GLESVersion != 5 && immersiveModeConfig.has_value();
     this->immersiveModeConfig = immersiveModeConfig.value_or(ImmersiveMode::Config{});
     audioEnabled = true;
-    frameSpeed = 1;
+    frameSpeed = 1.0;
+    frameSpeedRemainder = 0.0;
 
     core = std::make_unique<Core>(soFilePath);
 
@@ -562,6 +574,16 @@ void LibretroDroid::destroy() {
     video = nullptr;
     viewportRect = Rect(0.0f, 0.0f, 1.0f, 1.0f);
     stretchViewport = false;
+    {
+        std::lock_guard<std::mutex> outputs(outputsLock);
+        if (secondaryWindow != nullptr) {
+            ANativeWindow_release(secondaryWindow);
+            secondaryWindow = nullptr;
+        }
+        primaryCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
+        secondaryCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
+        outputsDirty = false;
+    }
     core = nullptr;
     rumble = nullptr;
     fpsSync = nullptr;
@@ -605,6 +627,7 @@ void LibretroDroid::step() {
 
     std::unique_lock<std::mutex> lock(coreLock);
     const auto stepStart = std::chrono::steady_clock::now();
+    applyDualScreenOutputs();
 
     if (vulkanRenderer && fpsSync) {
         // FIFO present blocks inside the queue lock for a full refresh. A core
@@ -633,7 +656,11 @@ void LibretroDroid::step() {
         runStart = std::chrono::steady_clock::now();
     }
 
-    for (size_t i = 0; i < frames * frameSpeed; i++) {
+    const double scheduledRuns = frames * frameSpeed + frameSpeedRemainder;
+    const auto coreRuns = static_cast<size_t>(scheduledRuns);
+    frameSpeedRemainder = scheduledRuns - static_cast<double>(coreRuns);
+
+    for (size_t i = 0; i < coreRuns; i++) {
         for (const auto& event : input->takeKeyboardEvents()) {
             Environment::getInstance().dispatchKeyboardEvent(event.down, event.key, event.character, event.modifiers);
         }
@@ -758,8 +785,9 @@ bool LibretroDroid::isRumbleEnabled() const {
     return rumbleEnabled;
 }
 
-void LibretroDroid::setFrameSpeed(unsigned int speed) {
-    frameSpeed = speed;
+void LibretroDroid::setFrameSpeed(double speed) {
+    frameSpeed = std::clamp(speed, 0.25, 16.0);
+    frameSpeedRemainder = 0.0;
     updateAudioSampleRateMultiplier();
 }
 
@@ -972,6 +1000,7 @@ void LibretroDroid::handleRumbleUpdates(const std::function<void(int, float, flo
 Rect LibretroDroid::setViewport(Rect viewportRect, bool stretch) {
     this->viewportRect = viewportRect;
     this->stretchViewport = stretch;
+    applyDualScreenOutputs();
 
     if (video != nullptr) {
         video->updateViewportSize(viewportRect, stretch);
@@ -993,6 +1022,53 @@ void LibretroDroid::setViewportAlignment(unsigned int viewportAlignment) {
     if (vulkanRenderer) {
         this->vulkanRenderer->updateViewportAlignment(viewportAlignment);
     }
+}
+
+void LibretroDroid::setDualScreenOutputs(Rect primary, ANativeWindow* window, Rect secondary) {
+    std::lock_guard<std::mutex> lock(outputsLock);
+    if (secondaryWindow != nullptr && secondaryWindow != window) {
+        ANativeWindow_release(secondaryWindow);
+    } else if (secondaryWindow != nullptr && secondaryWindow == window) {
+        // Balance the reference from ANativeWindow_fromSurface; we already hold one.
+        ANativeWindow_release(window);
+    }
+    secondaryWindow = window;
+    primaryCrop = primary;
+    secondaryCrop = secondary;
+    outputsDirty = true;
+}
+
+void LibretroDroid::applyDualScreenOutputs() {
+    std::lock_guard<std::mutex> lock(outputsLock);
+    if (!outputsDirty || (!video && !vulkanRenderer)) return;
+    outputsDirty = false;
+    if (video) {
+        video->updateSourceCrop(primaryCrop);
+        video->updateSecondaryOutput(secondaryWindow, secondaryCrop);
+    }
+    if (vulkanRenderer) {
+        vulkanRenderer->updateSourceCrop(primaryCrop);
+        vulkanRenderer->updateSecondaryOutput(secondaryWindow, secondaryCrop);
+    }
+}
+
+void LibretroDroid::onSecondaryTouchEvent(float x, float y) {
+    if (!input) return;
+    if (x < 0.0f || y < 0.0f || x > 1.0f || y > 1.0f) {
+        input->onMotionEvent(0, Input::MOTION_SOURCE_POINTER, -10.0f, -10.0f);
+        return;
+    }
+    Rect crop(0.0f, 0.0f, 1.0f, 1.0f);
+    {
+        std::lock_guard<std::mutex> lock(outputsLock);
+        crop = secondaryCrop;
+    }
+    input->onMotionEvent(
+        0,
+        Input::MOTION_SOURCE_POINTER,
+        crop.getX() + x * crop.getWidth(),
+        crop.getY() + y * crop.getHeight()
+    );
 }
 
 } //namespace libretrodroid

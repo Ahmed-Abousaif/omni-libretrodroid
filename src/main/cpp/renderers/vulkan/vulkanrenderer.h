@@ -9,6 +9,9 @@
 #include <thread>
 #include <condition_variable>
 #include <atomic>
+#include <array>
+
+#include <android/native_window.h>
 
 #include "../../vulkan/vulkancontext.h"
 #include "../../vulkan/vulkanshaders.h"
@@ -168,6 +171,16 @@ public:
 
     std::pair<float, float> getRelativePosition(float touchX, float touchY);
 
+    /** Part of the frame shown on the main surface (normalized, top-left origin). */
+    void updateSourceCrop(Rect crop);
+
+    /**
+     * Also draws [crop] of each frame to [window] (e.g. a second physical screen) in the same
+     * submission as the main surface. Pass nullptr to stop. Thread-safe; applied on the next
+     * frame. Takes its own reference to the window.
+     */
+    void updateSecondaryOutput(ANativeWindow* window, Rect crop);
+
     double getLastGpuTimeMs() const { return lastGpuTimeMs; }
 
     bool isReady() const { return initialized && swapchain != VK_NULL_HANDLE; }
@@ -203,7 +216,47 @@ private:
         float transform[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
         float offset[2] = { 0.0f, 0.0f };
     };
+    struct DrawParams {
+        PushConstants push {};
+        VkRect2D scissor { { 0, 0 }, { 0, 0 } };
+        bool letterboxed = true;
+    };
+    struct OutputTarget {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        VkExtent2D extent { 0, 0 };
+        const DrawParams* params = nullptr;
+    };
+    /** Second screen: its own surface and swapchain, drawn in the main frame's submission. */
+    struct SecondaryOutput {
+        ANativeWindow* window = nullptr;
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+        VkExtent2D extent { 0, 0 };
+        VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        std::vector<VkImage> images;
+        std::vector<VkImageView> views;
+        std::vector<VkFramebuffer> framebuffers;
+        std::vector<VkSemaphore> renderFinished;
+        VkSemaphore imageAvailable[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+        Rect crop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
+        DrawParams params {};
+        bool needsRecreate = false;
+        bool lost = false;
+    };
+
     void recomputePushConstants();
+    static Rect fitContent(float displayW, float displayH, float aspect, Rect viewport, bool stretch, unsigned int alignment);
+    static DrawParams computeDrawParams(Rect visible, Rect crop, VkSurfaceTransformFlagBitsKHR transform, VkExtent2D extent);
+    void recordOutput(VkCommandBuffer cmd, const OutputTarget& target, const struct retro_vulkan_image* image,
+                      VkSampler sampler, VkImageLayout imageLayout);
+
+    void applyPendingOutputs();
+    bool createSecondaryOutput(ANativeWindow* window);
+    bool createSecondarySwapchain();
+    void destroySecondarySwapchain();
+    void destroySecondaryOutput();
 
 private:
     bool initialized = false;
@@ -244,6 +297,14 @@ private:
     VkCommandBuffer commandBuffers[MAX_FRAMES_IN_FLIGHT] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
 
     PushConstants cachedPush {};
+    VkRect2D cachedScissor { { 0, 0 }, { 0, 0 } };
+    Rect sourceCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
+    SecondaryOutput secondary {};
+
+    std::mutex outputsMutex;
+    bool pendingSecondary = false;
+    ANativeWindow* pendingSecondaryWindow = nullptr;
+    Rect pendingSecondaryCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
     bool pushConstantsDirty = true;
     bool isDirtyFlag = true;
     uint32_t currentFrame = 0;

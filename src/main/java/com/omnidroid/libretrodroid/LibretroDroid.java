@@ -127,13 +127,27 @@ public class LibretroDroid {
     public static native void setNonBlockingVulkanPresent(boolean enabled);
     public static native void setAsyncVulkanPresentation(boolean enabled);
     public static native boolean isAsyncVulkanPresentation();
-    public static native void setFrameSpeed(int speed);
+    public static native void setFrameSpeed(float speed);
     public static native void setAudioEnabled(boolean enabled);
     public static native void setShaderConfig(GLRetroShader shader);
     public static native void setCacheDirectory(String cacheDir);
     public static native void setViewport(float x, float y, float width, float height);
     public static native float[] setPresentationViewport(float x, float y, float width, float height, boolean stretch);
     public static native void setViewportAlignment(int viewportAlignment);
+
+    /**
+     * Dual-screen split. The main surface shows the primary crop of each frame; when
+     * {@code secondarySurface} is not null it also shows the secondary crop. Crops are
+     * normalized to the frame with a top-left origin; pass 0, 0, 1, 1 for the whole frame.
+     */
+    public static native void setDualScreenOutputs(
+        float primaryX, float primaryY, float primaryWidth, float primaryHeight,
+        android.view.Surface secondarySurface,
+        float secondaryX, float secondaryY, float secondaryWidth, float secondaryHeight
+    );
+
+    /** Touch on the secondary surface, normalized to its picture. Values outside 0..1 release. */
+    public static native void onSecondaryTouchEvent(float x, float y);
 
     public static native byte[] serializeState();
     public static native boolean unserializeState(byte[] state);

@@ -20,6 +20,8 @@
 
 #include <GLES3/gl3.h>
 #include <GLES3/gl3ext.h>
+#include <EGL/egl.h>
+#include <android/native_window.h>
 #include <optional>
 #include <array>
 
@@ -77,6 +79,16 @@ public:
     void updateRotation(float rotation);
     void updateShaderType(ShaderManager::Config shaderConfig);
 
+    /** Part of the frame shown on the main surface (normalized, top-left origin). */
+    void updateSourceCrop(Rect crop);
+
+    /**
+     * Also draws [crop] of each frame to [window] (e.g. a second physical screen), using the
+     * current GL context. Pass nullptr to stop. Must be called on the GL thread. Takes its own
+     * reference to the window.
+     */
+    void updateSecondaryOutput(ANativeWindow* window, Rect crop);
+
     void renderFrame();
 
     void onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -91,8 +103,11 @@ public:
 
 private:
     void updateProgram();
+    void drawOutput(VideoLayout& layout, bool drawBackground);
+    void renderSecondaryOutput();
+    void releaseSecondaryOutput();
 
-    float getScreenDensity();
+    float getScreenDensity(VideoLayout& layout);
     float getTextureWidth();
     float getTextureHeight();
 
@@ -112,6 +127,11 @@ private:
     bool immersiveModeEnabled = false;
     ImmersiveMode immersiveMode;
     VideoLayout videoLayout;
+
+    VideoLayout secondaryLayout;
+    ANativeWindow* secondaryWindow = nullptr;
+    EGLSurface secondarySurface = EGL_NO_SURFACE;
+    EGLDisplay secondaryDisplay = EGL_NO_DISPLAY;
 
     Renderer* renderer;
 

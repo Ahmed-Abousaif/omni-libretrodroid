@@ -665,7 +665,7 @@ JNIEXPORT jboolean JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_isAsyn
 JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setFrameSpeed(
     JNIEnv* env,
     jclass obj,
-    jint speed
+    jfloat speed
 ) {
     LibretroDroid::getInstance().setFrameSpeed(speed);
 }
@@ -718,6 +718,36 @@ JNIEXPORT jfloatArray JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_set
     jfloatArray result = env->NewFloatArray(4);
     if (result != nullptr) env->SetFloatArrayRegion(result, 0, 4, edges);
     return result;
+}
+
+JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setDualScreenOutputs(
+    JNIEnv* env,
+    jclass obj,
+    jfloat primaryX,
+    jfloat primaryY,
+    jfloat primaryWidth,
+    jfloat primaryHeight,
+    jobject secondarySurface,
+    jfloat secondaryX,
+    jfloat secondaryY,
+    jfloat secondaryWidth,
+    jfloat secondaryHeight
+) {
+    ANativeWindow* window = secondarySurface != nullptr ? ANativeWindow_fromSurface(env, secondarySurface) : nullptr;
+    LibretroDroid::getInstance().setDualScreenOutputs(
+        Rect(primaryX, primaryY, primaryWidth, primaryHeight),
+        window,
+        Rect(secondaryX, secondaryY, secondaryWidth, secondaryHeight)
+    );
+}
+
+JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_onSecondaryTouchEvent(
+    JNIEnv* env,
+    jclass obj,
+    jfloat x,
+    jfloat y
+) {
+    LibretroDroid::getInstance().onSecondaryTouchEvent(x, y);
 }
 
 JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setViewportAlignment(

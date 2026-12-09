@@ -54,7 +54,7 @@ class GLRetroView(
         LibretroDroid.setAudioEnabled(value)
     }
 
-    var frameSpeed: Int by Delegates.observable(1) { _, _, value ->
+    var frameSpeed: Float by Delegates.observable(1f) { _, _, value ->
         LibretroDroid.setFrameSpeed(value)
     }
 

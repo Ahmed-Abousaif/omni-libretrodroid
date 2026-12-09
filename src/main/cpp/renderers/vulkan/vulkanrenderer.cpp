@@ -16,6 +16,11 @@ VulkanRenderer::VulkanRenderer() = default;
 
 VulkanRenderer::~VulkanRenderer() {
     deinitialize();
+    std::lock_guard<std::mutex> lock(outputsMutex);
+    if (pendingSecondaryWindow != nullptr) {
+        ANativeWindow_release(pendingSecondaryWindow);
+        pendingSecondaryWindow = nullptr;
+    }
 }
 
 bool VulkanRenderer::initialize() {
@@ -359,6 +364,8 @@ void VulkanRenderer::deinitialize() {
     if (device != VK_NULL_HANDLE) {
         waitQueueIdleLocked();
 
+        destroySecondaryOutput();
+
         for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
             if (imageAvailableSemaphores[i] != VK_NULL_HANDLE) {
                 vkDestroySemaphore(device, imageAvailableSemaphores[i], nullptr);
@@ -484,9 +491,6 @@ void VulkanRenderer::updateViewportAlignment(unsigned int alignment) {
 }
 
 Rect VulkanRenderer::getContentBounds() const {
-    if (stretchViewport) {
-        return currentViewport;
-    }
     float displayW = static_cast<float>(screenWidth > 0 ? screenWidth : (swapchainExtent.width > 0 ? swapchainExtent.width : 1));
     float displayH = static_cast<float>(screenHeight > 0 ? screenHeight : (swapchainExtent.height > 0 ? swapchainExtent.height : 1));
     if (screenWidth == 0 || screenHeight == 0) {
@@ -495,15 +499,29 @@ Rect VulkanRenderer::getContentBounds() const {
             displayH = static_cast<float>(swapchainExtent.width > 0 ? swapchainExtent.width : 1);
         }
     }
-
     float targetAspect = currentAspectRatio > 0.0f ? currentAspectRatio : (4.0f / 3.0f);
+    targetAspect *= sourceCrop.getWidth() / sourceCrop.getHeight();
+    return fitContent(displayW, displayH, targetAspect, currentViewport, stretchViewport, viewportAlignment);
+}
 
-    float vpW = displayW * currentViewport.getWidth();
-    float vpH = displayH * currentViewport.getHeight();
+Rect VulkanRenderer::fitContent(
+    float displayW,
+    float displayH,
+    float targetAspect,
+    Rect viewport,
+    bool stretch,
+    unsigned int alignment
+) {
+    if (stretch) {
+        return viewport;
+    }
+
+    float vpW = displayW * viewport.getWidth();
+    float vpH = displayH * viewport.getHeight();
     float vpAspect = vpW / (vpH > 0.0f ? vpH : 1.0f);
 
-    float scaleX = currentViewport.getWidth();
-    float scaleY = currentViewport.getHeight();
+    float scaleX = viewport.getWidth();
+    float scaleY = viewport.getHeight();
 
     if (targetAspect > vpAspect) {
         scaleY *= (vpAspect / targetAspect);
@@ -511,13 +529,13 @@ Rect VulkanRenderer::getContentBounds() const {
         scaleX *= (targetAspect / vpAspect);
     }
 
-    float logicalOffsetX = (currentViewport.getX() * 2.0f) - (1.0f - currentViewport.getWidth());
-    float logicalOffsetY = (currentViewport.getY() * 2.0f) - (1.0f - currentViewport.getHeight());
+    float logicalOffsetX = (viewport.getX() * 2.0f) - (1.0f - viewport.getWidth());
+    float logicalOffsetY = (viewport.getY() * 2.0f) - (1.0f - viewport.getHeight());
 
-    float emptyVerticalSpace = currentViewport.getHeight() - scaleY;
-    if (viewportAlignment == 1 /* V_ALIGN_TOP */) {
+    float emptyVerticalSpace = viewport.getHeight() - scaleY;
+    if (alignment == 1 /* V_ALIGN_TOP */) {
         logicalOffsetY -= emptyVerticalSpace;
-    } else if (viewportAlignment == 2 /* V_ALIGN_BOTTOM */) {
+    } else if (alignment == 2 /* V_ALIGN_BOTTOM */) {
         logicalOffsetY += emptyVerticalSpace;
     }
 
@@ -533,7 +551,33 @@ std::pair<float, float> VulkanRenderer::getRelativePosition(float touchX, float 
         x < 0 || y < 0 || x > bounds.getWidth() || y > bounds.getHeight()) {
         return {-10.0f, -10.0f};
     }
-    return {x / bounds.getWidth(), y / bounds.getHeight()};
+    return {
+        sourceCrop.getX() + sourceCrop.getWidth() * x / bounds.getWidth(),
+        sourceCrop.getY() + sourceCrop.getHeight() * y / bounds.getHeight()
+    };
+}
+
+void VulkanRenderer::updateSourceCrop(Rect crop) {
+    if (crop.getWidth() <= 0.0f || crop.getHeight() <= 0.0f) {
+        crop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
+    }
+    sourceCrop = crop;
+    pushConstantsDirty = true;
+    isDirtyFlag = true;
+}
+
+void VulkanRenderer::updateSecondaryOutput(ANativeWindow* window, Rect crop) {
+    if (window != nullptr) {
+        ANativeWindow_acquire(window);
+    }
+    std::lock_guard<std::mutex> lock(outputsMutex);
+    if (pendingSecondary && pendingSecondaryWindow != nullptr) {
+        ANativeWindow_release(pendingSecondaryWindow);
+    }
+    pendingSecondary = true;
+    pendingSecondaryWindow = window;
+    pendingSecondaryCrop = crop;
+    isDirtyFlag = true;
 }
 
 bool VulkanRenderer::createSwapchain() {
@@ -1091,16 +1135,31 @@ bool VulkanRenderer::createSyncObjects() {
 }
 
 void VulkanRenderer::recomputePushConstants() {
-    auto bounds = getContentBounds();
-    float scaleX = bounds.getWidth();
-    float scaleY = bounds.getHeight();
-    float logicalOffsetX = bounds.getX() * 2.0f + scaleX - 1.0f;
-    float logicalOffsetY = bounds.getY() * 2.0f + scaleY - 1.0f;
+    DrawParams params = computeDrawParams(getContentBounds(), sourceCrop, currentTransform, swapchainExtent);
+    cachedPush = params.push;
+    cachedScissor = params.scissor;
+    isLetterboxed = params.letterboxed;
+}
+
+VulkanRenderer::DrawParams VulkanRenderer::computeDrawParams(
+    Rect visible,
+    Rect crop,
+    VkSurfaceTransformFlagBitsKHR transform,
+    VkExtent2D extent
+) {
+    // The quad covers the whole frame; only [crop] of it lands on the visible box and the
+    // scissor clips the rest.
+    float scaleX = visible.getWidth() / crop.getWidth();
+    float scaleY = visible.getHeight() / crop.getHeight();
+    float frameX = visible.getX() - crop.getX() * scaleX;
+    float frameY = visible.getY() - crop.getY() * scaleY;
+    float logicalOffsetX = frameX * 2.0f + scaleX - 1.0f;
+    float logicalOffsetY = frameY * 2.0f + scaleY - 1.0f;
 
     float cosTheta = 1.0f;
     float sinTheta = 0.0f;
 
-    switch (currentTransform) {
+    switch (transform) {
         case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
             cosTheta = 0.0f;
             sinTheta = 1.0f;
@@ -1120,16 +1179,428 @@ void VulkanRenderer::recomputePushConstants() {
             break;
     }
 
+    DrawParams params;
     // Matrix column 0 = (m00, m10), column 1 = (m01, m11)
-    cachedPush.transform[0] = scaleX * cosTheta;
-    cachedPush.transform[1] = scaleX * sinTheta;
-    cachedPush.transform[2] = -scaleY * sinTheta;
-    cachedPush.transform[3] = scaleY * cosTheta;
+    params.push.transform[0] = scaleX * cosTheta;
+    params.push.transform[1] = scaleX * sinTheta;
+    params.push.transform[2] = -scaleY * sinTheta;
+    params.push.transform[3] = scaleY * cosTheta;
 
-    cachedPush.offset[0] = logicalOffsetX * cosTheta - logicalOffsetY * sinTheta;
-    cachedPush.offset[1] = logicalOffsetX * sinTheta + logicalOffsetY * cosTheta;
+    params.push.offset[0] = logicalOffsetX * cosTheta - logicalOffsetY * sinTheta;
+    params.push.offset[1] = logicalOffsetX * sinTheta + logicalOffsetY * cosTheta;
 
-    isLetterboxed = (scaleX < 0.999f || scaleY < 0.999f);
+    // Visible box in swapchain pixels, after the same pre-rotation.
+    float xs[2] = { visible.getX() * 2.0f - 1.0f, (visible.getX() + visible.getWidth()) * 2.0f - 1.0f };
+    float ys[2] = { visible.getY() * 2.0f - 1.0f, (visible.getY() + visible.getHeight()) * 2.0f - 1.0f };
+    float minX = 1.0f, maxX = -1.0f, minY = 1.0f, maxY = -1.0f;
+    for (float x : xs) {
+        for (float y : ys) {
+            float px = x * cosTheta - y * sinTheta;
+            float py = x * sinTheta + y * cosTheta;
+            minX = std::min(minX, px);
+            maxX = std::max(maxX, px);
+            minY = std::min(minY, py);
+            maxY = std::max(maxY, py);
+        }
+    }
+    auto toPixel = [](float ndc, uint32_t size) {
+        return static_cast<int32_t>(std::lround((std::clamp(ndc, -1.0f, 1.0f) + 1.0f) * 0.5f * static_cast<float>(size)));
+    };
+    int32_t left = toPixel(minX, extent.width);
+    int32_t top = toPixel(minY, extent.height);
+    params.scissor.offset = { left, top };
+    params.scissor.extent = {
+        static_cast<uint32_t>(std::max(0, toPixel(maxX, extent.width) - left)),
+        static_cast<uint32_t>(std::max(0, toPixel(maxY, extent.height) - top))
+    };
+
+    const bool cropped = crop.getX() != 0.0f || crop.getY() != 0.0f ||
+                         crop.getWidth() != 1.0f || crop.getHeight() != 1.0f;
+    params.letterboxed = cropped || visible.getWidth() < 0.999f || visible.getHeight() < 0.999f;
+    return params;
+}
+
+void VulkanRenderer::recordOutput(
+    VkCommandBuffer cmd,
+    const OutputTarget& target,
+    const struct retro_vulkan_image* image,
+    VkSampler sampler,
+    VkImageLayout imageLayout
+) {
+    const DrawParams& params = *target.params;
+    auto drawQuad = [&]() {
+        if (image == nullptr || image->image_view == VK_NULL_HANDLE) return;
+        VkViewport vp { 0.0f, 0.0f, static_cast<float>(target.extent.width), static_cast<float>(target.extent.height), 0.0f, 1.0f };
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &params.scissor);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+
+        if (pushDescriptorSupported && pfnCmdPushDescriptorSetKHR != nullptr) {
+            VkDescriptorImageInfo imageInfo {};
+            imageInfo.sampler = sampler;
+            imageInfo.imageView = image->image_view;
+            imageInfo.imageLayout = imageLayout;
+
+            VkWriteDescriptorSet write {};
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = VK_NULL_HANDLE;
+            write.dstBinding = 0;
+            write.dstArrayElement = 0;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &imageInfo;
+
+            pfnCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &write);
+        } else {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
+        }
+
+        vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConstants), &params.push);
+        vkCmdDraw(cmd, 6, 1, 0, 0);
+    };
+
+    if (dynamicRenderingSupported && pfnCmdBeginRendering != nullptr) {
+        // Modern VK_KHR_dynamic_rendering path: bypasses VkRenderPass and VkFramebuffer allocations
+        VkImageMemoryBarrier attachBarrier {};
+        attachBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        attachBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        attachBarrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        attachBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        attachBarrier.image = target.image;
+        attachBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        attachBarrier.subresourceRange.baseMipLevel = 0;
+        attachBarrier.subresourceRange.levelCount = 1;
+        attachBarrier.subresourceRange.baseArrayLayer = 0;
+        attachBarrier.subresourceRange.layerCount = 1;
+        attachBarrier.srcAccessMask = 0;
+        attachBarrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0,
+            0, nullptr,
+            0, nullptr,
+            1, &attachBarrier
+        );
+
+        VkRenderingAttachmentInfoKHR colorAttachment {};
+        colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
+        colorAttachment.imageView = target.view;
+        colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        // TBDR optimization: DONT_CARE bypasses clearing on-chip GMEM tile memory on full-bleed quads
+        colorAttachment.loadOp = params.letterboxed ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        colorAttachment.clearValue = { {{ 0.0f, 0.0f, 0.0f, 1.0f }} };
+
+        VkRenderingInfoKHR renderingInfo {};
+        renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO_KHR;
+        renderingInfo.renderArea.offset = { 0, 0 };
+        renderingInfo.renderArea.extent = target.extent;
+        renderingInfo.layerCount = 1;
+        renderingInfo.colorAttachmentCount = 1;
+        renderingInfo.pColorAttachments = &colorAttachment;
+
+        pfnCmdBeginRendering(cmd, &renderingInfo);
+        drawQuad();
+        pfnCmdEndRendering(cmd);
+
+        // Transition swapchain image from COLOR_ATTACHMENT_OPTIMAL to PRESENT_SRC_KHR
+        VkImageMemoryBarrier presentBarrier {};
+        presentBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        presentBarrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        presentBarrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        presentBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        presentBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        presentBarrier.image = target.image;
+        presentBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        presentBarrier.subresourceRange.baseMipLevel = 0;
+        presentBarrier.subresourceRange.levelCount = 1;
+        presentBarrier.subresourceRange.baseArrayLayer = 0;
+        presentBarrier.subresourceRange.layerCount = 1;
+        presentBarrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        presentBarrier.dstAccessMask = 0;
+
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0,
+            0, nullptr,
+            0, nullptr,
+            1, &presentBarrier
+        );
+    } else {
+        // Fallback VkRenderPassBeginInfo path
+        VkClearValue clearColor = { {{ 0.0f, 0.0f, 0.0f, 1.0f }} };
+        VkRenderPassBeginInfo rpbi {};
+        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpbi.renderPass = renderPass;
+        rpbi.framebuffer = target.framebuffer;
+        rpbi.renderArea.offset = { 0, 0 };
+        rpbi.renderArea.extent = target.extent;
+        rpbi.clearValueCount = 1;
+        rpbi.pClearValues = &clearColor;
+
+        vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        drawQuad();
+        vkCmdEndRenderPass(cmd);
+    }
+}
+
+void VulkanRenderer::applyPendingOutputs() {
+    bool changed = false;
+    ANativeWindow* window = nullptr;
+    Rect crop(0.0f, 0.0f, 1.0f, 1.0f);
+    {
+        std::lock_guard<std::mutex> lock(outputsMutex);
+        if (pendingSecondary) {
+            changed = true;
+            window = pendingSecondaryWindow;
+            crop = pendingSecondaryCrop;
+            pendingSecondary = false;
+            pendingSecondaryWindow = nullptr;
+        }
+    }
+
+    if (changed) {
+        secondary.crop = (crop.getWidth() > 0.0f && crop.getHeight() > 0.0f) ? crop : Rect(0.0f, 0.0f, 1.0f, 1.0f);
+        if (window != secondary.window) {
+            if (secondary.window != nullptr) {
+                waitQueueIdleLocked();
+                destroySecondaryOutput();
+            }
+            if (window != nullptr && !createSecondaryOutput(window)) {
+                LOGE("Secondary output: could not be created, staying on the main screen only");
+                destroySecondaryOutput();
+            }
+        }
+        if (window != nullptr) {
+            ANativeWindow_release(window);
+        }
+    }
+
+    if (secondary.lost) {
+        LOGW("Secondary output: surface lost");
+        waitQueueIdleLocked();
+        destroySecondaryOutput();
+    } else if (secondary.needsRecreate && secondary.surface != VK_NULL_HANDLE) {
+        waitQueueIdleLocked();
+        destroySecondarySwapchain();
+        if (createSecondarySwapchain()) {
+            secondary.needsRecreate = false;
+        } else {
+            destroySecondaryOutput();
+        }
+    }
+}
+
+bool VulkanRenderer::createSecondaryOutput(ANativeWindow* window) {
+    VkInstance instance = VulkanContext::getInstance().getInstanceHandle();
+    VkPhysicalDevice gpu = VulkanContext::getInstance().getGpu();
+    VkDevice device = VulkanContext::getInstance().getDevice();
+    if (instance == VK_NULL_HANDLE || gpu == VK_NULL_HANDLE || device == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    ANativeWindow_acquire(window);
+    secondary.window = window;
+
+    VkAndroidSurfaceCreateInfoKHR createInfo {};
+    createInfo.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    createInfo.window = window;
+    VkResult res = vkCreateAndroidSurfaceKHR(instance, &createInfo, nullptr, &secondary.surface);
+    if (res != VK_SUCCESS) {
+        LOGE("Secondary output: vkCreateAndroidSurfaceKHR failed: %d", res);
+        secondary.surface = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkBool32 supported = VK_FALSE;
+    vkGetPhysicalDeviceSurfaceSupportKHR(gpu, VulkanContext::getInstance().getQueueFamilyIndex(), secondary.surface, &supported);
+    if (!supported) {
+        LOGW("Secondary output: queue family does not report present support; trying anyway");
+    }
+
+    VkSemaphoreCreateInfo sci {};
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (auto& semaphore : secondary.imageAvailable) {
+        if (vkCreateSemaphore(device, &sci, nullptr, &semaphore) != VK_SUCCESS) {
+            semaphore = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+
+    if (!createSecondarySwapchain()) {
+        return false;
+    }
+    LOGI("Secondary output attached: %u x %u", secondary.extent.width, secondary.extent.height);
+    isDirtyFlag = true;
+    return true;
+}
+
+bool VulkanRenderer::createSecondarySwapchain() {
+    VkPhysicalDevice gpu = VulkanContext::getInstance().getGpu();
+    VkDevice device = VulkanContext::getInstance().getDevice();
+    if (secondary.surface == VK_NULL_HANDLE || device == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    VkSurfaceCapabilitiesKHR caps {};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, secondary.surface, &caps) != VK_SUCCESS) {
+        return false;
+    }
+
+    // The pipeline (and render pass) are built for the main swapchain's format, so the second
+    // screen has to use the same one.
+    uint32_t formatCount = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, secondary.surface, &formatCount, nullptr);
+    std::vector<VkSurfaceFormatKHR> formats(formatCount);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, secondary.surface, &formatCount, formats.data());
+    auto format = std::find_if(formats.begin(), formats.end(), [this](const VkSurfaceFormatKHR& f) {
+        return f.format == swapchainFormat;
+    });
+    if (format == formats.end()) {
+        LOGE("Secondary output: surface does not support format %d", swapchainFormat);
+        return false;
+    }
+
+    secondary.transform = caps.currentTransform;
+    if (caps.currentExtent.width != 0xFFFFFFFF && caps.currentExtent.width > 0) {
+        secondary.extent = caps.currentExtent;
+    } else {
+        uint32_t w = static_cast<uint32_t>(std::max(1, ANativeWindow_getWidth(secondary.window)));
+        uint32_t h = static_cast<uint32_t>(std::max(1, ANativeWindow_getHeight(secondary.window)));
+        secondary.extent.width = std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width);
+        secondary.extent.height = std::clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+    if (secondary.extent.width == 0 || secondary.extent.height == 0) {
+        return false;
+    }
+
+    uint32_t imageCount = caps.minImageCount + 1;
+    if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount) {
+        imageCount = caps.maxImageCount;
+    }
+
+    uint32_t presentModeCount = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, secondary.surface, &presentModeCount, nullptr);
+    std::vector<VkPresentModeKHR> presentModes(presentModeCount);
+    vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, secondary.surface, &presentModeCount, presentModes.data());
+    const bool hasMailbox = std::find(presentModes.begin(), presentModes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != presentModes.end();
+
+    VkSwapchainCreateInfoKHR sci {};
+    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sci.surface = secondary.surface;
+    sci.minImageCount = imageCount;
+    sci.imageFormat = format->format;
+    sci.imageColorSpace = format->colorSpace;
+    sci.imageExtent = secondary.extent;
+    sci.imageArrayLayers = 1;
+    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    sci.preTransform = secondary.transform;
+    sci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+                         ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    sci.presentMode = hasMailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    sci.clipped = VK_TRUE;
+
+    VkResult res = vkCreateSwapchainKHR(device, &sci, nullptr, &secondary.swapchain);
+    if (res != VK_SUCCESS) {
+        LOGE("Secondary output: vkCreateSwapchainKHR failed: %d", res);
+        secondary.swapchain = VK_NULL_HANDLE;
+        return false;
+    }
+
+    uint32_t count = 0;
+    vkGetSwapchainImagesKHR(device, secondary.swapchain, &count, nullptr);
+    secondary.images.resize(count);
+    vkGetSwapchainImagesKHR(device, secondary.swapchain, &count, secondary.images.data());
+
+    secondary.views.assign(count, VK_NULL_HANDLE);
+    secondary.renderFinished.assign(count, VK_NULL_HANDLE);
+    VkSemaphoreCreateInfo semaphoreInfo {};
+    semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (uint32_t i = 0; i < count; ++i) {
+        VkImageViewCreateInfo ivci {};
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = secondary.images[i];
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = format->format;
+        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ivci.subresourceRange.levelCount = 1;
+        ivci.subresourceRange.layerCount = 1;
+        if (vkCreateImageView(device, &ivci, nullptr, &secondary.views[i]) != VK_SUCCESS ||
+            vkCreateSemaphore(device, &semaphoreInfo, nullptr, &secondary.renderFinished[i]) != VK_SUCCESS) {
+            LOGE("Secondary output: could not create resources for image %u", i);
+            return false;
+        }
+    }
+
+    if (!dynamicRenderingSupported && renderPass != VK_NULL_HANDLE) {
+        secondary.framebuffers.assign(count, VK_NULL_HANDLE);
+        for (uint32_t i = 0; i < count; ++i) {
+            VkFramebufferCreateInfo fci {};
+            fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fci.renderPass = renderPass;
+            fci.attachmentCount = 1;
+            fci.pAttachments = &secondary.views[i];
+            fci.width = secondary.extent.width;
+            fci.height = secondary.extent.height;
+            fci.layers = 1;
+            if (vkCreateFramebuffer(device, &fci, nullptr, &secondary.framebuffers[i]) != VK_SUCCESS) {
+                LOGE("Secondary output: vkCreateFramebuffer failed for image %u", i);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void VulkanRenderer::destroySecondarySwapchain() {
+    VkDevice device = VulkanContext::getInstance().getDevice();
+    if (device != VK_NULL_HANDLE) {
+        for (auto framebuffer : secondary.framebuffers) {
+            if (framebuffer != VK_NULL_HANDLE) vkDestroyFramebuffer(device, framebuffer, nullptr);
+        }
+        for (auto view : secondary.views) {
+            if (view != VK_NULL_HANDLE) vkDestroyImageView(device, view, nullptr);
+        }
+        for (auto semaphore : secondary.renderFinished) {
+            if (semaphore != VK_NULL_HANDLE) vkDestroySemaphore(device, semaphore, nullptr);
+        }
+        if (secondary.swapchain != VK_NULL_HANDLE) {
+            vkDestroySwapchainKHR(device, secondary.swapchain, nullptr);
+        }
+    }
+    secondary.framebuffers.clear();
+    secondary.views.clear();
+    secondary.renderFinished.clear();
+    secondary.images.clear();
+    secondary.swapchain = VK_NULL_HANDLE;
+}
+
+void VulkanRenderer::destroySecondaryOutput() {
+    destroySecondarySwapchain();
+    VkDevice device = VulkanContext::getInstance().getDevice();
+    for (auto& semaphore : secondary.imageAvailable) {
+        if (semaphore != VK_NULL_HANDLE && device != VK_NULL_HANDLE) vkDestroySemaphore(device, semaphore, nullptr);
+        semaphore = VK_NULL_HANDLE;
+    }
+    VkInstance instance = VulkanContext::getInstance().getInstanceHandle();
+    if (secondary.surface != VK_NULL_HANDLE && instance != VK_NULL_HANDLE) {
+        vkDestroySurfaceKHR(instance, secondary.surface, nullptr);
+    }
+    secondary.surface = VK_NULL_HANDLE;
+    if (secondary.window != nullptr) {
+        ANativeWindow_release(secondary.window);
+        secondary.window = nullptr;
+    }
+    secondary.needsRecreate = false;
+    secondary.lost = false;
 }
 
 bool VulkanRenderer::renderFrame() {
@@ -1155,6 +1626,8 @@ bool VulkanRenderer::renderFrame() {
         }
         needsRecreate = false;
     }
+
+    applyPendingOutputs();
 
     // Wait on this slot's fence. Resetting is deferred until submission to avoid deadlock if acquire fails.
     VulkanContext::getInstance().waitForSyncFence();
@@ -1213,6 +1686,29 @@ bool VulkanRenderer::renderFrame() {
         renderFinishedSemaphores[imageIndex] == VK_NULL_HANDLE) {
         LOGE("Missing present semaphore for swapchain image %u", imageIndex);
         return false;
+    }
+
+    // The second screen must never stall the main one: skip it for this frame if no image is free.
+    bool drawSecondary = false;
+    uint32_t secondaryIndex = 0;
+    if (secondary.swapchain != VK_NULL_HANDLE && !secondary.needsRecreate && !secondary.lost) {
+        VkResult secRes = vkAcquireNextImageKHR(
+            device,
+            secondary.swapchain,
+            0,
+            secondary.imageAvailable[currentFrame],
+            VK_NULL_HANDLE,
+            &secondaryIndex
+        );
+        if (secRes == VK_SUCCESS || secRes == VK_SUBOPTIMAL_KHR) {
+            drawSecondary = secondaryIndex < secondary.renderFinished.size() &&
+                            secondary.renderFinished[secondaryIndex] != VK_NULL_HANDLE;
+            if (secRes == VK_SUBOPTIMAL_KHR) secondary.needsRecreate = true;
+        } else if (secRes == VK_ERROR_OUT_OF_DATE_KHR) {
+            secondary.needsRecreate = true;
+        } else if (secRes == VK_ERROR_SURFACE_LOST_KHR) {
+            secondary.lost = true;
+        }
     }
 
     const struct retro_vulkan_image* currentImage = VulkanContext::getInstance().getCurrentImage();
@@ -1304,158 +1800,42 @@ bool VulkanRenderer::renderFrame() {
         }
     }
 
-    if (dynamicRenderingSupported && pfnCmdBeginRendering != nullptr) {
-        // Modern VK_KHR_dynamic_rendering path: bypasses VkRenderPass and VkFramebuffer allocations
-        VkImageMemoryBarrier attachBarrier {};
-        attachBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        attachBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        attachBarrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        attachBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        attachBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        attachBarrier.image = swapchainImages[imageIndex];
-        attachBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        attachBarrier.subresourceRange.baseMipLevel = 0;
-        attachBarrier.subresourceRange.levelCount = 1;
-        attachBarrier.subresourceRange.baseArrayLayer = 0;
-        attachBarrier.subresourceRange.layerCount = 1;
-        attachBarrier.srcAccessMask = 0;
-        attachBarrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    DrawParams mainParams;
+    mainParams.push = cachedPush;
+    mainParams.scissor = cachedScissor;
+    mainParams.letterboxed = isLetterboxed;
 
-        vkCmdPipelineBarrier(
-            cmd,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            0,
-            0, nullptr,
-            0, nullptr,
-            1, &attachBarrier
+    OutputTarget mainTarget;
+    mainTarget.image = swapchainImages[imageIndex];
+    mainTarget.view = swapchainImageViews[imageIndex];
+    mainTarget.framebuffer = imageIndex < swapchainFramebuffers.size() ? swapchainFramebuffers[imageIndex] : VK_NULL_HANDLE;
+    mainTarget.extent = swapchainExtent;
+    mainTarget.params = &mainParams;
+    recordOutput(cmd, mainTarget, currentImage, activeSampler, targetLayout);
+
+    if (drawSecondary) {
+        secondary.params = computeDrawParams(
+            fitContent(
+                static_cast<float>(secondary.transform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)
+                                   ? secondary.extent.height : secondary.extent.width),
+                static_cast<float>(secondary.transform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)
+                                   ? secondary.extent.width : secondary.extent.height),
+                (currentAspectRatio > 0.0f ? currentAspectRatio : 4.0f / 3.0f) * secondary.crop.getWidth() / secondary.crop.getHeight(),
+                Rect(0.0f, 0.0f, 1.0f, 1.0f),
+                false,
+                0
+            ),
+            secondary.crop,
+            secondary.transform,
+            secondary.extent
         );
-
-        VkRenderingAttachmentInfoKHR colorAttachment {};
-        colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
-        colorAttachment.imageView = swapchainImageViews[imageIndex];
-        colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        // TBDR optimization: DONT_CARE bypasses clearing on-chip GMEM tile memory on full-bleed quads
-        colorAttachment.loadOp = isLetterboxed ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        colorAttachment.clearValue = { {{ 0.0f, 0.0f, 0.0f, 1.0f }} };
-
-        VkRenderingInfoKHR renderingInfo {};
-        renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO_KHR;
-        renderingInfo.renderArea.offset = { 0, 0 };
-        renderingInfo.renderArea.extent = swapchainExtent;
-        renderingInfo.layerCount = 1;
-        renderingInfo.colorAttachmentCount = 1;
-        renderingInfo.pColorAttachments = &colorAttachment;
-
-        pfnCmdBeginRendering(cmd, &renderingInfo);
-
-        if (currentImage != nullptr && currentImage->image_view != VK_NULL_HANDLE) {
-            VkViewport vp { 0.0f, 0.0f, static_cast<float>(swapchainExtent.width), static_cast<float>(swapchainExtent.height), 0.0f, 1.0f };
-            VkRect2D sc { { 0, 0 }, swapchainExtent };
-            vkCmdSetViewport(cmd, 0, 1, &vp);
-            vkCmdSetScissor(cmd, 0, 1, &sc);
-
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-
-            if (pushDescriptorSupported && pfnCmdPushDescriptorSetKHR != nullptr) {
-                VkDescriptorImageInfo imageInfo {};
-                imageInfo.sampler = activeSampler;
-                imageInfo.imageView = currentImage->image_view;
-                imageInfo.imageLayout = targetLayout;
-
-                VkWriteDescriptorSet write {};
-                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                write.dstSet = VK_NULL_HANDLE;
-                write.dstBinding = 0;
-                write.dstArrayElement = 0;
-                write.descriptorCount = 1;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                write.pImageInfo = &imageInfo;
-
-                pfnCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &write);
-            } else {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
-            }
-
-            vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConstants), &cachedPush);
-            vkCmdDraw(cmd, 6, 1, 0, 0);
-        }
-
-        pfnCmdEndRendering(cmd);
-
-        // Transition swapchain image from COLOR_ATTACHMENT_OPTIMAL to PRESENT_SRC_KHR
-        VkImageMemoryBarrier presentBarrier {};
-        presentBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        presentBarrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        presentBarrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        presentBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        presentBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        presentBarrier.image = swapchainImages[imageIndex];
-        presentBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        presentBarrier.subresourceRange.baseMipLevel = 0;
-        presentBarrier.subresourceRange.levelCount = 1;
-        presentBarrier.subresourceRange.baseArrayLayer = 0;
-        presentBarrier.subresourceRange.layerCount = 1;
-        presentBarrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        presentBarrier.dstAccessMask = 0;
-
-        vkCmdPipelineBarrier(
-            cmd,
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-            0,
-            0, nullptr,
-            0, nullptr,
-            1, &presentBarrier
-        );
-    } else {
-        // Fallback VkRenderPassBeginInfo path
-        VkClearValue clearColor = { {{ 0.0f, 0.0f, 0.0f, 1.0f }} };
-        VkRenderPassBeginInfo rpbi {};
-        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        rpbi.renderPass = renderPass;
-        rpbi.framebuffer = swapchainFramebuffers[imageIndex];
-        rpbi.renderArea.offset = { 0, 0 };
-        rpbi.renderArea.extent = swapchainExtent;
-        rpbi.clearValueCount = 1;
-        rpbi.pClearValues = &clearColor;
-
-        vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-        if (currentImage != nullptr && currentImage->image_view != VK_NULL_HANDLE) {
-            VkViewport vp { 0.0f, 0.0f, static_cast<float>(swapchainExtent.width), static_cast<float>(swapchainExtent.height), 0.0f, 1.0f };
-            VkRect2D sc { { 0, 0 }, swapchainExtent };
-            vkCmdSetViewport(cmd, 0, 1, &vp);
-            vkCmdSetScissor(cmd, 0, 1, &sc);
-
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-
-            if (pushDescriptorSupported && pfnCmdPushDescriptorSetKHR != nullptr) {
-                VkDescriptorImageInfo imageInfo {};
-                imageInfo.sampler = activeSampler;
-                imageInfo.imageView = currentImage->image_view;
-                imageInfo.imageLayout = targetLayout;
-
-                VkWriteDescriptorSet write {};
-                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                write.dstSet = VK_NULL_HANDLE;
-                write.dstBinding = 0;
-                write.dstArrayElement = 0;
-                write.descriptorCount = 1;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                write.pImageInfo = &imageInfo;
-
-                pfnCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &write);
-            } else {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
-            }
-
-            vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConstants), &cachedPush);
-            vkCmdDraw(cmd, 6, 1, 0, 0);
-        }
-
-        vkCmdEndRenderPass(cmd);
+        OutputTarget secondaryTarget;
+        secondaryTarget.image = secondary.images[secondaryIndex];
+        secondaryTarget.view = secondary.views[secondaryIndex];
+        secondaryTarget.framebuffer = secondaryIndex < secondary.framebuffers.size() ? secondary.framebuffers[secondaryIndex] : VK_NULL_HANDLE;
+        secondaryTarget.extent = secondary.extent;
+        secondaryTarget.params = &secondary.params;
+        recordOutput(cmd, secondaryTarget, currentImage, activeSampler, targetLayout);
     }
 
     if (timestampsSupported && timestampQueryPool != VK_NULL_HANDLE) {
@@ -1477,6 +1857,12 @@ bool VulkanRenderer::renderFrame() {
     waitStages[waitCount] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     waitCount++;
 
+    if (drawSecondary) {
+        waitSems[waitCount] = secondary.imageAvailable[currentFrame];
+        waitStages[waitCount] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        waitCount++;
+    }
+
     const auto& contextWaitSems = VulkanContext::getInstance().getWaitSemaphores();
     for (auto sem : contextWaitSems) {
         if (sem != VK_NULL_HANDLE && waitCount < MAX_SUBMIT_SEMAPHORES) {
@@ -1489,6 +1875,9 @@ bool VulkanRenderer::renderFrame() {
     VkSemaphore signalSems[MAX_SUBMIT_SEMAPHORES];
     uint32_t signalCount = 0;
     signalSems[signalCount++] = renderFinishedSemaphores[imageIndex];
+    if (drawSecondary) {
+        signalSems[signalCount++] = secondary.renderFinished[secondaryIndex];
+    }
 
     VkSemaphore coreSignal = VulkanContext::getInstance().getSignalSemaphore();
     if (coreSignal != VK_NULL_HANDLE && signalCount < MAX_SUBMIT_SEMAPHORES) {
@@ -1515,7 +1904,8 @@ bool VulkanRenderer::renderFrame() {
             waitInfos[i].pNext = nullptr;
             waitInfos[i].semaphore = waitSems[i];
             waitInfos[i].value = 0;
-            waitInfos[i].stageMask = (i == 0) ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+            // These legacy stage bits share their values with the synchronization2 ones.
+            waitInfos[i].stageMask = static_cast<VkPipelineStageFlags2KHR>(waitStages[i]);
             waitInfos[i].deviceIndex = 0;
         }
 
@@ -1568,6 +1958,8 @@ bool VulkanRenderer::renderFrame() {
                     replacement.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
                     vkCreateSemaphore(device, &replacement, nullptr, &imageAvailableSemaphores[currentFrame]);
                 }
+                // An acquired but unsubmitted second-screen image can't be reused safely.
+                if (drawSecondary) secondary.lost = true;
                 return false;
             }
             VulkanContext::getInstance().setCurrentFenceInFlight();
@@ -1605,6 +1997,8 @@ bool VulkanRenderer::renderFrame() {
                     replacement.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
                     vkCreateSemaphore(device, &replacement, nullptr, &imageAvailableSemaphores[currentFrame]);
                 }
+                // An acquired but unsubmitted second-screen image can't be reused safely.
+                if (drawSecondary) secondary.lost = true;
                 return false;
             }
             VulkanContext::getInstance().setCurrentFenceInFlight();
@@ -1639,6 +2033,22 @@ bool VulkanRenderer::renderFrame() {
     } else if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY || res == VK_ERROR_OUT_OF_HOST_MEMORY) {
         LOGE("CRITICAL: Vulkan Out of Memory (%d) in vkQueuePresentKHR", res);
         VulkanContext::getInstance().logMemoryBudget();
+    }
+
+    if (drawSecondary) {
+        VkPresentInfoKHR secondaryPresent {};
+        secondaryPresent.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        secondaryPresent.waitSemaphoreCount = 1;
+        secondaryPresent.pWaitSemaphores = &secondary.renderFinished[secondaryIndex];
+        secondaryPresent.swapchainCount = 1;
+        secondaryPresent.pSwapchains = &secondary.swapchain;
+        secondaryPresent.pImageIndices = &secondaryIndex;
+        VkResult secRes = vkQueuePresentKHR(presentQueue, &secondaryPresent);
+        if (secRes == VK_ERROR_OUT_OF_DATE_KHR || secRes == VK_SUBOPTIMAL_KHR) {
+            secondary.needsRecreate = true;
+        } else if (secRes == VK_ERROR_SURFACE_LOST_KHR) {
+            secondary.lost = true;
+        }
     }
 
     currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;

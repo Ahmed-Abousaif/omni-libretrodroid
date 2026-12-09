@@ -618,6 +618,7 @@ void LibretroDroid::step() {
 
     unsigned frames = 1;
     if (fpsSync) {
+        fpsSync->setMaxCatchUpFrames(allowFrameCatchUp ? 2u : 1u);
         unsigned requestedFrames = fpsSync->advanceFrames();
 
         // Heavy cores already spend the whole slice inside one retro_run.

@@ -24,12 +24,7 @@
 namespace libretrodroid {
 
 unsigned FPSSync::advanceFrames() {
-    if (exactContentRate) {
-        // Display callbacks jitter around their vblank. Allow a small lead so a slightly early callback can use
-        // its refresh instead of repeating a picture and then demanding two core runs on the following refresh.
-        const auto tolerance = isDisplayPaced() ? std::chrono::milliseconds(2) : std::chrono::milliseconds(0);
-        return advanceExactFrames(std::chrono::steady_clock::now(), tolerance);
-    }
+    if (exactContentRate) return advanceExactFrames(std::chrono::steady_clock::now());
     if (isDisplayPaced()) return 1;
 
     if (lastFrame == MIN_TIME) {
@@ -44,8 +39,12 @@ unsigned FPSSync::advanceFrames() {
 }
 
 FPSSync::FPSSync(double contentRefreshRate, double screenRefreshRate, bool exactContentRate)
-    : exactContentRate(exactContentRate),
-      contentInterval(exactContentRate ? std::llround(1e9 / contentRefreshRate) : 0) {
+    // A screen within tolerance of the content rate drives the core once per refresh, with audio stretched to
+    // match (see getTimeStretchFactor). Running the core on its own clock against such a screen would repeat a
+    // picture every few seconds (every ~3.7 s for 59.73 Hz content on 60 Hz) and jitter between 0 and 2 core
+    // runs per refresh whenever the two clocks are in phase. Exact pacing is only for screens that do not match.
+    : exactContentRate(exactContentRate && std::abs(contentRefreshRate - screenRefreshRate) >= FPS_TOLERANCE),
+      contentInterval(std::llround(1e9 / contentRefreshRate)) {
     this->contentRefreshRate = contentRefreshRate;
     this->screenRefreshRate = screenRefreshRate;
     this->useVSync = std::abs(contentRefreshRate - screenRefreshRate) < FPS_TOLERANCE;
@@ -68,16 +67,19 @@ double FPSSync::getTimeStretchFactor() {
 }
 
 unsigned FPSSync::advanceExactFrames(TimePoint now, std::chrono::nanoseconds earlyTolerance) {
-    // A long interruption starts a fresh clock. A short stall retains every frame of debt.
+    // A long interruption starts a fresh clock.
     if (nextContentFrame == MIN_TIME || now - nextContentFrame > std::chrono::milliseconds(250)) {
         nextContentFrame = now;
     }
     const auto available = now + earlyTolerance - nextContentFrame;
     if (available < std::chrono::nanoseconds::zero()) return 0;
 
-    constexpr int64_t maxCatchUpFrames = 4;
-    const auto frames = std::min<int64_t>(1 + available / contentInterval, maxCatchUpFrames);
-    nextContentFrame += contentInterval * frames;
+    // Run at most maxCatchUpFrames and drop any further debt. Carrying debt forward makes a device that is
+    // already too slow run even more core frames per refresh, which falls further behind until the reset above.
+    // Skipping the dropped slots keeps the clock in phase with the original deadlines.
+    const int64_t due = 1 + available / contentInterval;
+    const int64_t frames = std::min<int64_t>(due, maxCatchUpFrames);
+    nextContentFrame += contentInterval * due;
     return static_cast<unsigned>(frames);
 }
 

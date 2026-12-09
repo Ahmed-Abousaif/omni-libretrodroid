@@ -18,6 +18,7 @@
 #ifndef LIBRETRODROID_FPSSYNC_H
 #define LIBRETRODROID_FPSSYNC_H
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -40,6 +41,8 @@ public:
     // Pace in software even when the screen rate matches content. Used when
     // present itself must not block, so a core thread can keep using the queue.
     void setSoftwarePace(bool enabled) { softwarePace = enabled; }
+    // Upper bound on core frames one exact-rate refresh may run. Later debt is dropped, not carried.
+    void setMaxCatchUpFrames(unsigned frames) { maxCatchUpFrames = std::max(1u, frames); }
 
     // The display may call early or miss a refresh. Run only the core frames that are due.
     unsigned advanceExactFrames(TimePoint now, std::chrono::nanoseconds earlyTolerance = {});
@@ -51,7 +54,7 @@ private:
     bool useVSync;
     bool softwarePace = false;
     const bool exactContentRate;
-    const double FPS_TOLERANCE = 5;
+    static constexpr double FPS_TOLERANCE = 5;
 
     const TimePoint MIN_TIME = TimePoint::min();
     void start();
@@ -60,6 +63,7 @@ private:
     Duration sampleInterval;
     TimePoint nextContentFrame = MIN_TIME;
     std::chrono::nanoseconds contentInterval;
+    unsigned maxCatchUpFrames = 2;
 };
 
 }

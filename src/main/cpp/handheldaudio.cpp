@@ -45,6 +45,7 @@ oboe::DataCallbackResult Audio::onHandheldAudioReady(oboe::AudioStream* stream, 
         state.playedFrames = 0;
         state.lastUnderrun = -1;
         state.lastGrowth = 0;
+        state.recovering = false;
     }
     if (state.speed != speed || state.smoothing != smoothing) {
         if (state.phase == Phase::Playing) state.phase = Phase::FadingOut;
@@ -55,14 +56,18 @@ oboe::DataCallbackResult Audio::onHandheldAudioReady(oboe::AudioStream* stream, 
 
     state.playedFrames += frames;
     if (state.phase == Phase::Filling) {
-        if (available < state.target) {
+        // After an underrun, resume at half the target and let the rate controller refill the rest. Waiting for
+        // the full target turned every short hiccup into 40-130 ms of silence.
+        const int32_t resumeLevel = state.recovering ? std::max(1, state.target / 2) : state.target;
+        if (available < resumeLevel) {
             std::fill_n(output, frames * 2, int16_t{0});
             latencyTuner->tune();
             return oboe::DataCallbackResult::Continue;
         }
         state.resampler.reset();
         state.filter.reset();
-        state.smoothedFill = state.target;
+        state.smoothedFill = state.recovering ? available : state.target;
+        state.recovering = false;
         state.integral = 0.0;
         state.fractionalFrames = 0.0;
         state.trimAfterFade = false;
@@ -107,6 +112,7 @@ oboe::DataCallbackResult Audio::onHandheldAudioReady(oboe::AudioStream* stream, 
                     state.lastGrowth = state.playedFrames;
                 }
                 state.lastUnderrun = state.playedFrames;
+                state.recovering = true;
                 state.phase = Phase::FadingOut;
                 break;
             }

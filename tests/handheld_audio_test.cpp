@@ -21,38 +21,45 @@ void check(bool condition, const char* message) {
 
 void checkPacing() {
     constexpr double fps = 4194304.0 / 70224.0;
-    for (int displayRate : {60, 90, 120}) {
+    for (int displayRate : {90, 120}) {
         libretrodroid::FPSSync pacing(fps, displayRate, true);
+        check(pacing.usesExactContentRate(), "Mismatched screens should pace the handheld core exactly");
         int frames = 0;
         for (int tick = 0; tick < 60 * displayRate; ++tick) {
             const auto now = libretrodroid::TimePoint{} + std::chrono::nanoseconds(1000000000LL * tick / displayRate);
-            frames += pacing.advanceExactFrames(now);
+            const auto ran = pacing.advanceExactFrames(now);
+            check(ran <= 1, "A faster screen should never need more than one core frame per refresh");
+            frames += ran;
         }
         check(std::abs(frames - fps * 60.0) < 1.0, "Hardware refresh changed the handheld core rate");
         check(pacing.getTimeStretchFactor() == 1.0, "Handheld audio must use the core sample rate");
     }
 
-    libretrodroid::FPSSync pacing(fps, 60, true);
+    // A matching screen drives the core once per refresh, like every other core, and stretches audio to match.
+    // Exact pacing against 60 Hz repeats a picture every ~3.7 s and jitters between 0 and 2 runs per refresh.
+    libretrodroid::FPSSync matched(fps, 60, true);
+    check(!matched.usesExactContentRate(), "A matching screen must stay display-paced");
+    check(matched.advanceFrames() == 1, "Display pacing must run one core frame per refresh");
+    check(matched.getTimeStretchFactor() == fps / 60.0, "Display-paced handheld audio must be stretched");
+
+    libretrodroid::FPSSync pacing(fps, 120, true);
     const auto start = libretrodroid::TimePoint{};
     check(pacing.advanceExactFrames(start) == 1, "Core must run immediately at launch");
     const auto stall = start + std::chrono::milliseconds(200);
-    check(pacing.advanceExactFrames(stall) == 4, "First catch-up should be bounded");
-    check(pacing.advanceExactFrames(stall) == 4, "Catch-up should retain the remaining debt");
-    check(pacing.advanceExactFrames(stall) == 3, "Catch-up should finish the remaining due frames");
-    check(pacing.advanceExactFrames(stall) == 0, "Catch-up must stop at the next deadline");
-    check(pacing.advanceExactFrames(stall + std::chrono::seconds(1)) == 1, "A long pause should reset the clock");
+    check(pacing.advanceExactFrames(stall) == 2, "Catch-up should be bounded to two frames");
+    check(pacing.advanceExactFrames(stall) == 0, "Catch-up must drop the remaining debt");
+    const auto interval = std::chrono::nanoseconds(std::llround(1e9 / fps));
+    check(pacing.advanceExactFrames(start + interval * 12) == 1, "Pacing should resume on the original phase");
+
+    libretrodroid::FPSSync single(fps, 120, true);
+    single.setMaxCatchUpFrames(1);
+    check(single.advanceExactFrames(start) == 1, "Core must run immediately at launch");
+    check(single.advanceExactFrames(stall) == 1, "Disabled catch-up must run a single frame");
+    check(single.advanceExactFrames(stall + std::chrono::seconds(1)) == 1, "A long pause should reset the clock");
 
     libretrodroid::FPSSync legacy(fps, 60);
     check(!legacy.usesExactContentRate() && legacy.advanceFrames() == 1, "Legacy display pacing changed");
     check(legacy.getTimeStretchFactor() == fps / 60.0, "Legacy sample-rate calculation changed");
-
-    libretrodroid::FPSSync displayPacing(fps, 60, true);
-    constexpr auto tolerance = std::chrono::milliseconds(2);
-    check(displayPacing.advanceExactFrames(start, tolerance) == 1, "Display-paced start should provide a frame");
-    check(displayPacing.advanceExactFrames(start + std::chrono::milliseconds(16), tolerance) == 1,
-          "A slightly early display callback should still receive the next handheld frame");
-    check(displayPacing.advanceExactFrames(start + std::chrono::milliseconds(19), tolerance) == 0,
-          "Display jitter tolerance must not allow extra emulation runs");
 }
 
 std::vector<int16_t> renderTone(int inputRate, int frequency, const std::vector<int>& blockSizes) {

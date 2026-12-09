@@ -128,6 +128,7 @@ private:
         int16_t lastLeft = 0;
         int16_t lastRight = 0;
         bool trimAfterFade = false;
+        bool recovering = false;
         bool smoothing = false;
     };
     const Profile profile;

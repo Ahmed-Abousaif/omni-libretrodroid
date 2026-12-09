@@ -138,7 +138,7 @@ public:
     bool isRumbleEnabled() const;
     void handleRumbleUpdates(const std::function<void(int, float, float)> &handler);
 
-    void setFrameSpeed(unsigned int speed);
+    void setFrameSpeed(double speed);
 
     void setAudioEnabled(bool enabled);
 
@@ -179,7 +179,9 @@ protected:
     static void callback_retro_set_input_poll();
 
 private:
-    unsigned int frameSpeed = 1;
+    // Game speed multiplier. Fractions below 1 skip core frames; frameSpeedRemainder carries the leftover.
+    double frameSpeed = 1.0;
+    double frameSpeedRemainder = 0.0;
     bool smoothGameBoySound = true;
     std::atomic<bool> audioEnabled { true };
     bool preferLowLatencyAudio = false;

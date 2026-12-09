@@ -126,7 +126,9 @@ void Audio::updateStretch(size_t frames) {
         return;
     }
 
-    const double ratio = (static_cast<double>(stretchWindowFrames) / elapsed) / inputSampleRate;
+    // Slow motion feeds samples at a fraction of the rate on purpose; measure against that rate.
+    const double expectedRate = inputSampleRate * std::min(1.0, playbackSpeed.load(std::memory_order_relaxed));
+    const double ratio = (static_cast<double>(stretchWindowFrames) / elapsed) / expectedRate;
     stretchWindowFrames = 0;
     stretchWindowStart = now;
 
@@ -210,7 +212,7 @@ void Audio::write(const int16_t *data, size_t frames) {
 }
 
 void Audio::setPlaybackSpeed(double speed) {
-    playbackSpeed.store(std::max(1.0, speed), std::memory_order_relaxed);
+    playbackSpeed.store(std::max(0.25, speed), std::memory_order_relaxed);
 }
 
 oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream* stream, void* audioData, int32_t frames) {

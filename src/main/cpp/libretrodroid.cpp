@@ -20,6 +20,7 @@
 
 #include <EGL/egl.h>
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -393,7 +394,8 @@ void LibretroDroid::create(
     immersiveModeEnabled = GLESVersion >= 3 && GLESVersion != 5 && immersiveModeConfig.has_value();
     this->immersiveModeConfig = immersiveModeConfig.value_or(ImmersiveMode::Config{});
     audioEnabled = true;
-    frameSpeed = 1;
+    frameSpeed = 1.0;
+    frameSpeedRemainder = 0.0;
 
     core = std::make_unique<Core>(soFilePath);
 
@@ -633,7 +635,11 @@ void LibretroDroid::step() {
         runStart = std::chrono::steady_clock::now();
     }
 
-    for (size_t i = 0; i < frames * frameSpeed; i++) {
+    const double scheduledRuns = frames * frameSpeed + frameSpeedRemainder;
+    const auto coreRuns = static_cast<size_t>(scheduledRuns);
+    frameSpeedRemainder = scheduledRuns - static_cast<double>(coreRuns);
+
+    for (size_t i = 0; i < coreRuns; i++) {
         for (const auto& event : input->takeKeyboardEvents()) {
             Environment::getInstance().dispatchKeyboardEvent(event.down, event.key, event.character, event.modifiers);
         }
@@ -758,8 +764,9 @@ bool LibretroDroid::isRumbleEnabled() const {
     return rumbleEnabled;
 }
 
-void LibretroDroid::setFrameSpeed(unsigned int speed) {
-    frameSpeed = speed;
+void LibretroDroid::setFrameSpeed(double speed) {
+    frameSpeed = std::clamp(speed, 0.25, 16.0);
+    frameSpeedRemainder = 0.0;
     updateAudioSampleRateMultiplier();
 }
 

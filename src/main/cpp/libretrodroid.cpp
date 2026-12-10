@@ -169,7 +169,8 @@ void LibretroDroid::resetGlobalVariables() {
     video = nullptr;
     vulkanRenderer = nullptr;
     fpsSync = nullptr;
-    input = nullptr;
+    inputActive.store(false, std::memory_order_release);
+    input.reset();
     rumble = nullptr;
     nonBlockingVulkanPresent = false;
     smoothGameBoySound = true;
@@ -395,33 +396,33 @@ void LibretroDroid::onMotionEvent(
     float yAxis
 ) {
     LOGD("Received motion event: %d %.2f, %.2f", source, xAxis, yAxis);
-    if (input) {
-        input->onMotionEvent(port, source, xAxis, yAxis);
+    if (inputActive.load(std::memory_order_acquire)) {
+        input.onMotionEvent(port, source, xAxis, yAxis);
     }
 }
 
 void LibretroDroid::onTouchEvent(float xAxis, float yAxis) {
     LOGD("Received touch event: %.2f, %.2f", xAxis, yAxis);
-    if (!input) {
+    if (!inputActive.load(std::memory_order_acquire)) {
         return;
     }
     if (video) {
         auto [x, y] = video->getLayout().getRelativePosition(xAxis, yAxis);
-        input->onMotionEvent(0, Input::MOTION_SOURCE_POINTER, x, y);
+        input.onMotionEvent(0, Input::MOTION_SOURCE_POINTER, x, y);
     } else if (vulkanRenderer) {
         auto [x, y] = vulkanRenderer->getRelativePosition(xAxis, yAxis);
-        input->onMotionEvent(0, Input::MOTION_SOURCE_POINTER, x, y);
+        input.onMotionEvent(0, Input::MOTION_SOURCE_POINTER, x, y);
     }
 }
 
 void LibretroDroid::onKeyboardEvent(bool down, unsigned key, uint32_t character, uint16_t modifiers) {
-    if (input) input->onKeyboardEvent(down, key, character, modifiers);
+    if (inputActive.load(std::memory_order_acquire)) input.onKeyboardEvent(down, key, character, modifiers);
 }
 
 void LibretroDroid::onKeyEvent(unsigned int port, int action, int keyCode) {
     LOGD("Received key event with action (%d) and keycode (%d)", action, keyCode);
-    if (input) {
-        input->onKeyEvent(port, action, keyCode);
+    if (inputActive.load(std::memory_order_acquire)) {
+        input.onKeyEvent(port, action, keyCode);
     }
 }
 
@@ -663,7 +664,8 @@ void LibretroDroid::destroy() {
 void LibretroDroid::resume() {
     LOGD("Performing libretrodroid resume");
 
-    input = std::make_unique<Input>();
+    input.reset();
+    inputActive.store(true, std::memory_order_release);
 
     fpsSync->reset();
     audio->start();
@@ -681,7 +683,8 @@ void LibretroDroid::pause() {
         vulkanRenderer->savePipelineCache();
     }
 
-    input = nullptr;
+    inputActive.store(false, std::memory_order_release);
+    input.reset();
 }
 
 void LibretroDroid::step() {
@@ -727,7 +730,7 @@ void LibretroDroid::step() {
     frameSpeedRemainder = scheduledRuns - static_cast<double>(coreRuns);
 
     for (size_t i = 0; i < coreRuns; i++) {
-        for (const auto& event : input->takeKeyboardEvents()) {
+        for (const auto& event : input.takeKeyboardEvents()) {
             Environment::getInstance().dispatchKeyboardEvent(event.down, event.key, event.character, event.modifiers);
         }
         core->retro_run();
@@ -933,8 +936,8 @@ int16_t LibretroDroid::handleSetInputState(
     unsigned int index,
     unsigned int id
 ) {
-    if (input) {
-        return input->getInputState(port, device, index, id);
+    if (inputActive.load(std::memory_order_acquire)) {
+        return input.getInputState(port, device, index, id);
     }
     return 0;
 }
@@ -1100,9 +1103,9 @@ void LibretroDroid::applyDualScreenOutputs() {
 }
 
 void LibretroDroid::onSecondaryTouchEvent(float x, float y) {
-    if (!input) return;
+    if (!inputActive.load(std::memory_order_acquire)) return;
     if (x < 0.0f || y < 0.0f || x > 1.0f || y > 1.0f) {
-        input->onMotionEvent(0, Input::MOTION_SOURCE_POINTER, -10.0f, -10.0f);
+        input.onMotionEvent(0, Input::MOTION_SOURCE_POINTER, -10.0f, -10.0f);
         return;
     }
     Rect crop(0.0f, 0.0f, 1.0f, 1.0f);
@@ -1110,7 +1113,7 @@ void LibretroDroid::onSecondaryTouchEvent(float x, float y) {
         std::lock_guard<std::mutex> lock(outputsLock);
         crop = secondaryCrop;
     }
-    input->onMotionEvent(
+    input.onMotionEvent(
         0,
         Input::MOTION_SOURCE_POINTER,
         crop.getX() + x * crop.getWidth(),

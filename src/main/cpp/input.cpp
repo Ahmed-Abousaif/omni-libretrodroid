@@ -280,6 +280,13 @@ void Input::onMotionEvent(int port, int motionSource, float xAxis, float yAxis) 
     }
 }
 
+void Input::reset() {
+    std::lock_guard<std::mutex> lock(padsMutex);
+    for (auto& pad : pads) pad = GamePadState();
+    keyboardKeys.clear();
+    keyboardEvents.clear();
+}
+
 template<typename... T>
 bool Input::anyPressed(unsigned int port, unsigned int id, T &... args) const {
     return anyPressed(port, id) || anyPressed(port, args...);

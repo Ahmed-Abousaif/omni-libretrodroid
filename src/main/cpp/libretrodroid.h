@@ -176,6 +176,8 @@ public:
 private:
     void applyDualScreenOutputs();
     void updateAudioSampleRateMultiplier();
+    void configureTiming(double coreFps, double coreSampleRate);
+    void applySystemTimingChange();
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
     void afterGameLoad();
     void flushAudioSamples();
@@ -228,6 +230,10 @@ private:
     std::unique_ptr<Core> core;
     std::atomic<bool> coreGameLoaded { false };
     std::unique_ptr<Audio> audio;
+    std::mutex audioLock;
+    bool audioRunning = false;
+    double contentFps = 0.0;
+    double contentSampleRate = 0.0;
     std::array<int16_t, 128> pendingAudioSamples;
     size_t pendingAudioFrames = 0;
     std::unique_ptr<Video> video;

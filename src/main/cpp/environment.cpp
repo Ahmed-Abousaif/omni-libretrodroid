@@ -81,6 +81,10 @@ void Environment::deinitialize() {
     gameGeometryHeight = 0;
     gameGeometryAspectRatio = -1.0f;
 
+    systemTimingUpdated = false;
+    systemTimingFps = 0.0;
+    systemTimingSampleRate = 0.0;
+
     rumbleStates.fill(libretrodroid::RumbleState {});
 
     {
@@ -428,8 +432,26 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             LOGI("Called RETRO_ENVIRONMENT_GET_PERF_INTERFACE");
             return false;
 
-            // TODO... RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO can also change frame-rate
-        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
+            // Cores call this when the content changes video mode or frame rate (e.g. Flycast on a 60 -> 30 fps
+            // switch). Ignoring the timing keeps the frontend pacing the old rate, so content plays too fast or slow.
+            const auto *avInfo = static_cast<const struct retro_system_av_info *>(data);
+            if (avInfo == nullptr) return false;
+            LOGI("Called RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: %ux%u, %.4f fps, %.0f Hz",
+                 avInfo->geometry.base_width, avInfo->geometry.base_height,
+                 avInfo->timing.fps, avInfo->timing.sample_rate);
+            gameGeometryHeight = avInfo->geometry.base_height;
+            gameGeometryWidth = avInfo->geometry.base_width;
+            gameGeometryAspectRatio = avInfo->geometry.aspect_ratio;
+            gameGeometryUpdated = true;
+            if (avInfo->timing.fps > 0.0 && avInfo->timing.sample_rate > 0.0) {
+                systemTimingFps = avInfo->timing.fps;
+                systemTimingSampleRate = avInfo->timing.sample_rate;
+                systemTimingUpdated = true;
+            }
+            return true;
+        }
+
         case RETRO_ENVIRONMENT_SET_GEOMETRY: {
             LOGI("Called RETRO_ENVIRONMENT_SET_GEOMETRY");
             struct retro_game_geometry *geometry = static_cast<struct retro_game_geometry *>(data);
@@ -797,6 +819,22 @@ bool Environment::isGameGeometryUpdated() const {
 
 void Environment::clearGameGeometryUpdated() {
     gameGeometryUpdated = false;
+}
+
+bool Environment::isSystemTimingUpdated() const {
+    return systemTimingUpdated;
+}
+
+void Environment::clearSystemTimingUpdated() {
+    systemTimingUpdated = false;
+}
+
+double Environment::getSystemTimingFps() const {
+    return systemTimingFps;
+}
+
+double Environment::getSystemTimingSampleRate() const {
+    return systemTimingSampleRate;
 }
 
 unsigned int Environment::getGameGeometryWidth() const {

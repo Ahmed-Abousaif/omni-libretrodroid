@@ -97,9 +97,64 @@ int16_t LibretroDroid::callback_set_input_state(
 }
 
 void LibretroDroid::updateAudioSampleRateMultiplier() {
+    // setFrameSpeed calls this from the UI thread while configureTiming may replace the stream.
+    std::lock_guard<std::mutex> lock(audioLock);
     if (audio) {
         audio->setPlaybackSpeed(frameSpeed);
     }
+}
+
+// Builds frame pacing and the audio stream for the core's frame rate and sample rate.
+// Runs at game load and again whenever the core reports new timing through SET_SYSTEM_AV_INFO.
+void LibretroDroid::configureTiming(double coreFps, double coreSampleRate) {
+    contentFps = coreFps;
+    contentSampleRate = coreSampleRate;
+
+    Audio::Profile audioProfile = Audio::Profile::Legacy;
+    // mGBA can emulate other hardware. Only the Game Boy family's native cadence opts in.
+    if (std::abs(coreFps - 59.7275) < 0.01 && coreSampleRate > 0.0) {
+        if (coreLibraryName == "Gambatte") audioProfile = Audio::Profile::GameBoy;
+        if (coreLibraryName == "mGBA") audioProfile = Audio::Profile::GameBoyAdvance;
+    }
+    fpsSync = std::make_unique<FPSSync>(coreFps, screenRefreshRate, audioProfile != Audio::Profile::Legacy);
+    if (fpsSync->usesExactContentRate()) {
+        LOGI("Handheld audio: %s at %.6f fps, %.0f Hz native audio", coreLibraryName.c_str(), coreFps, coreSampleRate);
+    }
+    const auto inputSampleRate = static_cast<int32_t>(std::lround(coreSampleRate * fpsSync->getTimeStretchFactor()));
+
+    {
+        std::lock_guard<std::mutex> lock(audioLock);
+        // Drop the old stream before opening the new one so two Oboe streams never play at once.
+        audio = nullptr;
+        audio = std::make_unique<Audio>(
+            inputSampleRate,
+            coreFps,
+            preferLowLatencyAudio,
+            audioProfile
+        );
+        audio->setGameBoySmoothing(smoothGameBoySound);
+        if (audioRunning) audio->start();
+    }
+    updateAudioSampleRateMultiplier();
+
+    VulkanContext::getInstance().setTargetFrameRate(static_cast<float>(coreFps));
+}
+
+void LibretroDroid::applySystemTimingChange() {
+    auto& environment = Environment::getInstance();
+    if (!environment.isSystemTimingUpdated()) return;
+    environment.clearSystemTimingUpdated();
+
+    const double fps = environment.getSystemTimingFps();
+    const double sampleRate = environment.getSystemTimingSampleRate();
+    // Cores often repeat SET_SYSTEM_AV_INFO for a geometry change alone; only a real timing change rebuilds.
+    if (std::abs(fps - contentFps) < 0.001 && std::abs(sampleRate - contentSampleRate) < 0.5) return;
+
+    LOGI("Core timing changed: %.4f fps / %.0f Hz -> %.4f fps / %.0f Hz",
+         contentFps, contentSampleRate, fps, sampleRate);
+    configureTiming(fps, sampleRate);
+    frameSpeedRemainder = 0.0;
+    ADPFManager::getInstance().updateTargetDuration(static_cast<int64_t>(1e9 / fps));
 }
 
 // TODO... Do we really need this?
@@ -107,6 +162,9 @@ void LibretroDroid::resetGlobalVariables() {
     coreGameLoaded.store(false, std::memory_order_release);
     core = nullptr;
     audio = nullptr;
+    audioRunning = false;
+    contentFps = 0.0;
+    contentSampleRate = 0.0;
     pendingAudioFrames = 0;
     video = nullptr;
     vulkanRenderer = nullptr;
@@ -587,7 +645,13 @@ void LibretroDroid::destroy() {
     core = nullptr;
     rumble = nullptr;
     fpsSync = nullptr;
-    audio = nullptr;
+    {
+        std::lock_guard<std::mutex> audioGuard(audioLock);
+        audio = nullptr;
+    }
+    audioRunning = false;
+    contentFps = 0.0;
+    contentSampleRate = 0.0;
 
     Environment::getInstance().setMemoryMapChangedCallback(nullptr);
     Environment::getInstance().deinitialize();
@@ -603,12 +667,14 @@ void LibretroDroid::resume() {
 
     fpsSync->reset();
     audio->start();
+    audioRunning = true;
     refreshAspectRatio();
 }
 
 void LibretroDroid::pause() {
     LOGD("Performing libretrodroid pause");
     audio->stop();
+    audioRunning = false;
 
     if (vulkanRenderer) {
         vulkanRenderer->flushAsync();
@@ -716,6 +782,9 @@ void LibretroDroid::step() {
     if (rumble && rumbleEnabled) {
         rumble->fetchFromEnvironment();
     }
+
+    // The core reports a new frame rate or sample rate from inside retro_run().
+    applySystemTimingChange();
 
     // Some games override the core geometry at runtime. These fields get updated in retro_run().
     if (Environment::getInstance().isGameGeometryUpdated()) {
@@ -938,32 +1007,10 @@ void LibretroDroid::afterGameLoad() {
     struct retro_system_av_info system_av_info {};
     core->retro_get_system_av_info(&system_av_info);
 
-    const double coreFps = system_av_info.timing.fps;
-    const double coreSampleRate = system_av_info.timing.sample_rate;
-    Audio::Profile audioProfile = Audio::Profile::Legacy;
-    // mGBA can emulate other hardware. Only the Game Boy family's native cadence opts in.
-    if (std::abs(coreFps - 59.7275) < 0.01 && coreSampleRate > 0.0) {
-        if (coreLibraryName == "Gambatte") audioProfile = Audio::Profile::GameBoy;
-        if (coreLibraryName == "mGBA") audioProfile = Audio::Profile::GameBoyAdvance;
-    }
-    fpsSync = std::make_unique<FPSSync>(coreFps, screenRefreshRate, audioProfile != Audio::Profile::Legacy);
-    if (fpsSync->usesExactContentRate()) {
-        LOGI("Handheld audio: %s at %.6f fps, %.0f Hz native audio", coreLibraryName.c_str(), coreFps, coreSampleRate);
-    }
-    const auto inputSampleRate = static_cast<int32_t>(std::lround(coreSampleRate * fpsSync->getTimeStretchFactor()));
-
-    audio = std::make_unique<Audio>(
-        inputSampleRate,
-        coreFps,
-        preferLowLatencyAudio,
-        audioProfile
-    );
-    audio->setGameBoySmoothing(smoothGameBoySound);
-    updateAudioSampleRateMultiplier();
+    configureTiming(system_av_info.timing.fps, system_av_info.timing.sample_rate);
 
     defaultAspectRatio = findDefaultAspectRatio(system_av_info);
 
-    VulkanContext::getInstance().setTargetFrameRate(static_cast<float>(system_av_info.timing.fps));
     if (system_av_info.timing.fps > 0.0) {
         int64_t targetDurationNanos = static_cast<int64_t>(1e9 / system_av_info.timing.fps);
         ADPFManager::getInstance().startSession(gettid(), targetDurationNanos);

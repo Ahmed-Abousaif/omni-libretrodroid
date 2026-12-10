@@ -70,7 +70,9 @@ private:
 
 private:
     const double kp = 0.006;
-    const double ki = 0.00002;
+    // Integral gain per second of audio. The controller used to be fed frames/1000 as its time step
+    // (48x a real second at 48 kHz), and the gains were tuned against that, so this keeps that response.
+    const double ki = 0.00002 * 48.0;
     const double maxp = 0.003;
     const double maxi = 0.005;
 

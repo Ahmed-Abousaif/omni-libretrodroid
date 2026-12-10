@@ -138,7 +138,8 @@ void Audio::updateStretch(size_t frames) {
             soundTouch = std::make_unique<soundtouch::SoundTouch>();
             soundTouch->setSampleRate(inputSampleRate);
             soundTouch->setChannels(2);
-            soundTouch->setSetting(SETTING_USE_QUICKSEEK, 0);
+            // Stretching only runs while the emulator is already behind, so keep it cheap.
+            soundTouch->setSetting(SETTING_USE_QUICKSEEK, 1);
             soundTouch->setSetting(SETTING_USE_AA_FILTER, 1);
             soundTouch->setSetting(SETTING_SEQUENCE_MS, 30);
             soundTouch->setSetting(SETTING_SEEKWINDOW_MS, 20);
@@ -220,7 +221,9 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream* stream, void* au
     auto* output = static_cast<int16_t*>(audioData);
     if (profile != Profile::Legacy) return onHandheldAudioReady(stream, output, frames);
 
-    const double correction = computeDynamicBufferConversionFactor(0.001 * frames);
+    const int32_t outputRate = stream->getSampleRate();
+    const double correction = computeDynamicBufferConversionFactor(
+        static_cast<double>(frames) / (outputRate > 0 ? outputRate : 48000));
     const double step = baseConversionFactor * correction * playbackSpeed.load(std::memory_order_relaxed);
     // Big audio bursts at fast-forward can exceed the input scratch buffer.
     const auto maxOutput = frames * step + 1.0 <= scratchFrames

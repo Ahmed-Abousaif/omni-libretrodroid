@@ -62,6 +62,8 @@ public:
     std::vector<KeyboardEvent> takeKeyboardEvents();
     void onKeyEvent(unsigned int port, int action, int keyCode);
     void onMotionEvent(int port, int motionSource, float xAxis, float yAxis);
+    /** Releases every button, centres every axis and drops queued keyboard events. */
+    void reset();
 
 private:
     const int UNKNOWN_KEY = -1;

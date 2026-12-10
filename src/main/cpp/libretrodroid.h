@@ -239,7 +239,11 @@ private:
     std::unique_ptr<Video> video;
     std::unique_ptr<VulkanRenderer> vulkanRenderer;
     std::unique_ptr<FPSSync> fpsSync;
-    std::unique_ptr<Input> input;
+    // One Input for the whole process. Both views write to it straight from the UI thread, so it
+    // must never be freed under a caller the way the old per-resume unique_ptr was; pause and
+    // resume flip inputActive and clear it instead. Input guards its own state with a mutex.
+    Input input;
+    std::atomic<bool> inputActive{false};
     std::unique_ptr<Rumble> rumble;
     std::string coreLibraryName;
     std::string coreLibraryVersion;

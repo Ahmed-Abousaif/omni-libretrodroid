@@ -135,12 +135,14 @@ class GLRetroView(
         return (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.refreshRate
     }
 
+    // Buttons and sticks go straight to native input, which locks its own state: queueing them
+    // on the GL thread made each one wait for the frame in progress, up to a frame of lag.
     fun sendKeyEvent(action: Int, keyCode: Int, port: Int = 0) {
-        queueEvent { LibretroDroid.onKeyEvent(port, action, keyCode) }
+        LibretroDroid.onKeyEvent(port, action, keyCode)
     }
 
     fun sendMotionEvent(source: Int, xAxis: Float, yAxis: Float, port: Int = 0) {
-        queueEvent { LibretroDroid.onMotionEvent(port, source, xAxis, yAxis) }
+        LibretroDroid.onMotionEvent(port, source, xAxis, yAxis)
     }
 
     override fun onTouchEvent(event: MotionEvent?): Boolean {

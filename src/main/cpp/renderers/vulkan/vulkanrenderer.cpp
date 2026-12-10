@@ -2020,11 +2020,15 @@ bool VulkanRenderer::renderFrame() {
     }
 
     // Present the swapchain image to the display.
-    // Note: queueMutex is intentionally NOT locked during vkQueuePresentKHR.
-    // On Android, vkQueuePresentKHR interacts with SurfaceFlinger / BufferQueue and can block
-    // waiting for VSYNC in FIFO mode. Holding queueMutex here would freeze core rendering threads
-    // (such as PS2 MTGS or Cemu Latte) from calling vkQueueSubmit for up to 16.6ms.
+    // vkQueuePresentKHR can block in FIFO mode, so with a dedicated present queue it runs without
+    // queueMutex and core threads (PS2 MTGS, Cemu Latte) keep submitting. When the present queue is
+    // the core's own queue, Vulkan requires calls on it to be externally synchronized: presenting
+    // while a core thread submits is undefined behaviour, so that case must take the lock.
+    const bool presentQueueShared = presentQueue == queue;
+    std::unique_lock<std::mutex> presentLock(VulkanContext::getInstance().getQueueMutex(), std::defer_lock);
+    if (presentQueueShared) presentLock.lock();
     res = vkQueuePresentKHR(presentQueue, &pi);
+    if (presentLock.owns_lock()) presentLock.unlock();
 
     if (suboptimal || res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_SURFACE_LOST_KHR) {
         needsRecreate = true;
@@ -2043,7 +2047,9 @@ bool VulkanRenderer::renderFrame() {
         secondaryPresent.swapchainCount = 1;
         secondaryPresent.pSwapchains = &secondary.swapchain;
         secondaryPresent.pImageIndices = &secondaryIndex;
+        if (presentQueueShared) presentLock.lock();
         VkResult secRes = vkQueuePresentKHR(presentQueue, &secondaryPresent);
+        if (presentLock.owns_lock()) presentLock.unlock();
         if (secRes == VK_ERROR_OUT_OF_DATE_KHR || secRes == VK_SUBOPTIMAL_KHR) {
             secondary.needsRecreate = true;
         } else if (secRes == VK_ERROR_SURFACE_LOST_KHR) {

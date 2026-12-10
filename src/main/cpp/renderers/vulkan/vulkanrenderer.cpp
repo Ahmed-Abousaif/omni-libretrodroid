@@ -1714,7 +1714,7 @@ bool VulkanRenderer::renderFrame() {
     const struct retro_vulkan_image* currentImage = VulkanContext::getInstance().getCurrentImage();
     static uint32_t s_renderLogCount = 0;
     if (s_renderLogCount++ % 60 == 0) {
-        LOGI("VulkanRenderer::renderFrame [frame %u]: currentImage=%p, view=%p, swapchainExtent=%ux%u",
+        LOGV("VulkanRenderer::renderFrame [frame %u]: currentImage=%p, view=%p, swapchainExtent=%ux%u",
              s_renderLogCount,
              currentImage,
              currentImage ? (void*)(uintptr_t)currentImage->image_view : nullptr,

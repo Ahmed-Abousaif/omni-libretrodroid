@@ -34,6 +34,7 @@ namespace libretrodroid {
 class ImageRendererES3: public Renderer {
 public:
     explicit ImageRendererES3();
+    ~ImageRendererES3() override;
     uintptr_t getTexture() override;
     uintptr_t getFramebuffer() override;
     void onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch) override;
@@ -49,7 +50,7 @@ public:
 private:
     void initializeTextures(unsigned int width, unsigned int height);
     void applyGLSwizzle(int r, int g, int b, int a);
-    void convertDataFrom0RGB1555(const void *data, unsigned int width, unsigned int height, size_t pitch) const;
+    const uint16_t* convertDataFrom0RGB1555(const void *data, unsigned int width, unsigned int height, size_t pitch);
 
 private:
     int pixelFormat = RETRO_PIXEL_FORMAT_RGB565;
@@ -61,7 +62,14 @@ private:
 
     bool isDirty = true;
 
-    unsigned int currentTexture = 0;
+    // The GPU may still be sampling the last frame while the core hands us the next one. Uploading
+    // into that same texture makes the driver stall or copy, so rotate through a few.
+    static constexpr int TEXTURE_COUNT = 3;
+    unsigned int textures[TEXTURE_COUNT] = { 0, 0, 0 };
+    int currentTexture = 0;
+
+    // The core owns its frame buffer and may re-send it unchanged, so convert into our own copy.
+    std::vector<uint16_t> convertedFrame;
 
     ShaderManager::Chain shaders;
     std::unique_ptr<ES3Utils::Framebuffers> framebuffers = std::make_unique<ES3Utils::Framebuffers>();

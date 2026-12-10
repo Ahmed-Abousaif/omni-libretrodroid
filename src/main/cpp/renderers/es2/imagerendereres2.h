@@ -44,8 +44,8 @@ public:
     PassData getPassData(unsigned int layer) override;
 
 private:
-    void convertDataFromRGB8888(const void* pixelData, size_t size);
-    void convertDataFrom0RGB1555(const void *data, unsigned int width, unsigned int height, size_t pitch) const;
+    // Packs the frame into frameCopy (converted where GLES2 needs it) and returns it.
+    const void* prepareFrame(const void *data, unsigned int width, unsigned int height, size_t pitch);
 
 private:
     int pixelFormat = RETRO_PIXEL_FORMAT_RGB565;
@@ -57,6 +57,9 @@ private:
     bool linear = false;
 
     unsigned int currentTexture = 0;
+
+    // The core owns its frame buffer and may re-send it unchanged, so never convert it in place.
+    std::vector<uint8_t> frameCopy;
 };
 
 }

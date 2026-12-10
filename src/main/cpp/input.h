@@ -20,8 +20,8 @@
 
 #include <cstdint>
 #include <mutex>
-#include <unordered_set>
 #include <array>
+#include <atomic>
 #include <vector>
 #include "../../libretro-common/include/libretro.h"
 
@@ -30,9 +30,9 @@ namespace libretrodroid {
 class Input {
 
 private:
+    // Written on the UI thread under padsMutex, then published to the atomics below.
     struct GamePadState {
-        std::unordered_set<int> pressedKeys;
-
+        uint32_t pressed = 0;   // Bits 0-15: RETRO_DEVICE_ID_JOYPAD_*; bits 16-19: the four diagonals.
         int dpadXAxis = 0;
         int dpadYAxis = 0;
         float joypadLeftXAxis = 0;
@@ -41,6 +41,14 @@ private:
         float joypadRightYAxis = 0;
         float pointerScreenXAxis = -1;
         float pointerScreenYAxis = -1;
+    };
+
+    // What the core reads. Cores query input_state many times per frame, sometimes from their
+    // own threads, so reads are lock-free loads of values already resolved on the writer side.
+    struct PublishedPad {
+        std::atomic<uint32_t> buttons { 0 };  // Bits 0-15 resolved (d-pad merged); bits 16-19 raw diagonals.
+        std::atomic<uint64_t> analog { 0 };   // Four int16: left X, left Y, right X, right Y.
+        std::atomic<uint64_t> pointer { 0 };  // int16 X, int16 Y, pressed flag.
     };
 
 public:
@@ -68,18 +76,18 @@ public:
 private:
     const int UNKNOWN_KEY = -1;
 
-    template<typename ...T>
-    bool anyPressed(unsigned int port, unsigned int id, T&... args) const;
-    bool anyPressed(unsigned int port, unsigned int id) const;
     int convertAndroidToLibretroKey(int keyCode) const;
+    void publish(unsigned port);   // Requires padsMutex.
 
-    // VulkanRetroView feeds input from the UI/coroutine thread while the
-    // emulation thread reads it inside retro_run → input_state. Guard the
-    // whole pad set so heavy cores (long steps) cannot tear unordered_set.
+    static constexpr size_t KEYBOARD_WORDS = (RETROK_LAST + 63) / 64;
+
     mutable std::mutex padsMutex;
     GamePadState pads[4];
-    std::unordered_set<unsigned> keyboardKeys;
     std::vector<KeyboardEvent> keyboardEvents;
+
+    PublishedPad published[4];
+    std::atomic<uint64_t> keyboardKeys[KEYBOARD_WORDS] {};
+    std::atomic<bool> hasKeyboardEvents { false };
 };
 
 }

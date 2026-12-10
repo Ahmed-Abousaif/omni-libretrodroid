@@ -62,8 +62,11 @@ void FPSSync::reset() {
     nextContentFrame = MIN_TIME;
 }
 
-double FPSSync::getTimeStretchFactor() {
-    return useVSync && !exactContentRate ? contentRefreshRate / screenRefreshRate : 1.0;
+double FPSSync::getTimeStretchFactor() const {
+    // Display pacing runs the core once per refresh, so it makes screenRefreshRate frames of audio every second
+    // instead of contentRefreshRate: audio arrives faster by screen / content and must be consumed that much faster.
+    // On its own clock (exact pacing, or software pacing under Vulkan MAILBOX) it arrives at the core's own rate.
+    return isDisplayPaced() && !exactContentRate ? screenRefreshRate / contentRefreshRate : 1.0;
 }
 
 unsigned FPSSync::advanceExactFrames(TimePoint now, std::chrono::nanoseconds earlyTolerance) {

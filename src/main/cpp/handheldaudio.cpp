@@ -14,8 +14,9 @@ void Audio::initializeHandheldAudio(int32_t outputSampleRate) {
     state.target = state.baseTarget;
     state.smoothedFill = state.target;
     state.secondsPerFrame = 1.0 / outputSampleRate;
-    // Leave headroom at the cutoff for the small playback-rate correction.
-    state.resampler.configure(baseConversionFactor * 1.009, scratchFrames);
+    // Leave headroom at the cutoff for the small playback-rate correction and for the time stretch of a
+    // display-paced ~60 Hz screen (60 / 59.73 = 1.0046).
+    state.resampler.configure(baseConversionFactor * 1.009 * 1.005, scratchFrames);
     if (profile == Profile::GameBoy) state.filter.configure(inputSampleRate);
 }
 
@@ -92,7 +93,7 @@ oboe::DataCallbackResult Audio::onHandheldAudioReady(oboe::AudioStream* stream, 
         if (state.trimAfterFade) state.phase = Phase::FadingOut;
     }
 
-    const double step = baseConversionFactor * speed * (1.0 + adjustment);
+    const double step = baseConversionFactor * timeStretch.load(std::memory_order_relaxed) * speed * (1.0 + adjustment);
     const auto maxOutputFrames = frames * step + 1.0 <= scratchFrames
         ? frames : std::max(1, static_cast<int32_t>((scratchFrames - 1) / step));
     int32_t completed = 0;

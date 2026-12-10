@@ -49,6 +49,8 @@ public:
 
     void write(const int16_t *data, size_t frames);
     void setPlaybackSpeed(double speed);
+    /** How much faster than the core's nominal sample rate audio arrives, from frame pacing. */
+    void setTimeStretch(double stretch) { timeStretch.store(stretch, std::memory_order_relaxed); }
     void setGameBoySmoothing(bool enabled) { gameBoySmoothing.store(enabled, std::memory_order_relaxed); }
 
 private:
@@ -70,7 +72,9 @@ private:
 
 private:
     const double kp = 0.006;
-    const double ki = 0.00002;
+    // Integral gain per second of audio. The controller used to be fed frames/1000 as its time step
+    // (48x a real second at 48 kHz), and the gains were tuned against that, so this keeps that response.
+    const double ki = 0.00002 * 48.0;
     const double maxp = 0.003;
     const double maxi = 0.005;
 
@@ -92,6 +96,7 @@ private:
     double errorIntegral = 0.0;
 
     std::atomic<double> playbackSpeed { 1.0 };
+    std::atomic<double> timeStretch { 1.0 };
 
     std::unique_ptr<soundtouch::SoundTouch> soundTouch;
     std::atomic<bool> stretching { false };

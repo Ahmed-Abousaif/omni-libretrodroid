@@ -176,6 +176,7 @@ public:
 private:
     void applyDualScreenOutputs();
     void updateAudioSampleRateMultiplier();
+    void updateAudioTimeStretch();
     void configureTiming(double coreFps, double coreSampleRate);
     void applySystemTimingChange();
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
@@ -234,6 +235,7 @@ private:
     bool audioRunning = false;
     double contentFps = 0.0;
     double contentSampleRate = 0.0;
+    double appliedTimeStretch = 1.0;
     std::array<int16_t, 128> pendingAudioSamples;
     size_t pendingAudioFrames = 0;
     std::unique_ptr<Video> video;

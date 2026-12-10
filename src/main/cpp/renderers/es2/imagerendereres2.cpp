@@ -18,6 +18,8 @@
 #include "imagerendereres2.h"
 #include "../../libretro-common/include/libretro.h"
 
+#include <cstring>
+
 namespace libretrodroid {
 
 ImageRendererES2::ImageRendererES2() {
@@ -30,11 +32,7 @@ void ImageRendererES2::onNewFrame(const void *data, unsigned width, unsigned hei
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, bytesPerPixel);
 
-    if (pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888) {
-        convertDataFromRGB8888(data, pitch * height);
-    } else if (pixelFormat == RETRO_PIXEL_FORMAT_0RGB1555) {
-        convertDataFrom0RGB1555(data, width, height, pitch);
-    }
+    data = prepareFrame(data, width, height, pitch);
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
@@ -45,31 +43,42 @@ void ImageRendererES2::onNewFrame(const void *data, unsigned width, unsigned hei
         glTexImage2D(GL_TEXTURE_2D, 0, glInternalFormat, width, height, 0, glFormat, glType, nullptr);
     }
 
-    // If the given texture has the correct size we just upload it.
-    if (bytesPerPixel * width == pitch) {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, glFormat, glType, data);
-    } else {
-        // Here we are forced to take the long and slow way to upload the padded texture.
-        for (int i = 0; i < height; i++) {
-            auto row = (char*) data + (pitch) * i;
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, i, width, 1, glFormat, glType, row);
-        }
-    }
+    // GLES2 has no GL_UNPACK_ROW_LENGTH, so frames are always packed to width before upload.
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, glFormat, glType, data);
 
     glBindTexture(GL_TEXTURE_2D, 0);
 
     Renderer::onNewFrame(data, width, height, pitch);
 }
 
-void ImageRendererES2::convertDataFromRGB8888(const void *data, size_t size) {
-    char* pixelData = (char*) data;
+const void* ImageRendererES2::prepareFrame(const void *data, unsigned int width, unsigned int height, size_t pitch) {
+    const size_t rowBytes = static_cast<size_t>(width) * bytesPerPixel;
+    const bool convert = pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888 || pixelFormat == RETRO_PIXEL_FORMAT_0RGB1555;
+    if (!convert && rowBytes == pitch) return data;
 
-    for (int i = 0; i < size - 4; i += 4) {
-        auto currentRed = pixelData[i + 0];
-        auto currentBlue = pixelData[i + 2];
-        pixelData[i + 0] = currentBlue;
-        pixelData[i + 2] = currentRed;
+    frameCopy.resize(rowBytes * height);
+    for (unsigned int y = 0; y < height; ++y) {
+        const auto* source = static_cast<const uint8_t*>(data) + y * pitch;
+        uint8_t* target = frameCopy.data() + y * rowBytes;
+        if (pixelFormat == RETRO_PIXEL_FORMAT_XRGB8888) {
+            // XRGB8888 is BGRA in memory; GLES2 wants RGBA.
+            for (unsigned int x = 0; x < width; ++x) {
+                target[x * 4 + 0] = source[x * 4 + 2];
+                target[x * 4 + 1] = source[x * 4 + 1];
+                target[x * 4 + 2] = source[x * 4 + 0];
+                target[x * 4 + 3] = source[x * 4 + 3];
+            }
+        } else if (pixelFormat == RETRO_PIXEL_FORMAT_0RGB1555) {
+            const auto* in = reinterpret_cast<const uint16_t*>(source);
+            auto* out = reinterpret_cast<uint16_t*>(target);
+            for (unsigned int x = 0; x < width; ++x) {
+                out[x] = (in[x] & 0x1Fu) | ((in[x] & (0x3FFu << 5)) << 1);
+            }
+        } else {
+            std::memcpy(target, source, rowBytes);
+        }
     }
+    return frameCopy.data();
 }
 
 uintptr_t ImageRendererES2::getTexture() {
@@ -99,16 +108,6 @@ void ImageRendererES2::setPixelFormat(int pixelFormat) {
             this->glType = GL_UNSIGNED_SHORT_5_6_5;
             this->bytesPerPixel = 2;
             break;
-    }
-}
-
-void ImageRendererES2::convertDataFrom0RGB1555(const void *data, unsigned int width, unsigned int height, size_t pitch) const {
-    auto castData = (uint16_t*) data;
-
-    for (int i = 0; i < height * pitch / bytesPerPixel; ++i) {
-         castData[i] = ((0x1Fu) & castData[i])
-            | (((0x1Fu << 5) & castData[i]) << 1)
-            | (((0x1Fu << 10) & castData[i]) << 1);
     }
 }
 

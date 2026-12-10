@@ -17,6 +17,7 @@
 
 #include "input.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include <android/input.h>
@@ -26,143 +27,102 @@
 
 namespace libretrodroid {
 
+namespace {
+
+constexpr uint32_t bit(unsigned id) {
+    // Diagonals (50-53) live above the 16 standard buttons.
+    return id < 16 ? (1u << id) : (1u << (16 + id - Input::RETRO_DEVICE_ID_JOYPAD_UP_LEFT));
+}
+
+int16_t toAxis(double value) {
+    const double scaled = value * Input::MAX_RANGE_MOTION;
+    return static_cast<int16_t>(std::clamp(scaled, -32768.0, 32767.0));
+}
+
+uint64_t pack(int16_t a, int16_t b, int16_t c, int16_t d) {
+    return static_cast<uint64_t>(static_cast<uint16_t>(a))
+        | static_cast<uint64_t>(static_cast<uint16_t>(b)) << 16
+        | static_cast<uint64_t>(static_cast<uint16_t>(c)) << 32
+        | static_cast<uint64_t>(static_cast<uint16_t>(d)) << 48;
+}
+
+int16_t unpack(uint64_t packed, unsigned slot) {
+    return static_cast<int16_t>(static_cast<uint16_t>(packed >> (16 * slot)));
+}
+
+} // namespace
+
 int16_t Input::getInputState(unsigned port, unsigned device, unsigned index, unsigned id) {
-    if (port >= 4 || port < 0) return 0;
+    if (port >= 4) return 0;
+    const PublishedPad& pad = published[port];
 
-    std::lock_guard<std::mutex> lock(padsMutex);
-
-    unsigned deviceType = device & RETRO_DEVICE_MASK;
-
-    switch (deviceType) {
+    switch (device & RETRO_DEVICE_MASK) {
         case RETRO_DEVICE_KEYBOARD:
-            return keyboardKeys.count(id) != 0;
-        case RETRO_DEVICE_JOYPAD: {
-            if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
-                int16_t mask = 0;
-                if (pads[port].dpadXAxis == -1 || anyPressed(port, RETRO_DEVICE_ID_JOYPAD_LEFT, Input::RETRO_DEVICE_ID_JOYPAD_DOWN_LEFT, Input::RETRO_DEVICE_ID_JOYPAD_UP_LEFT)) {
-                    mask |= (1 << RETRO_DEVICE_ID_JOYPAD_LEFT);
-                }
-                if (pads[port].dpadXAxis == 1 || anyPressed(port, RETRO_DEVICE_ID_JOYPAD_RIGHT, Input::RETRO_DEVICE_ID_JOYPAD_UP_RIGHT, Input::RETRO_DEVICE_ID_JOYPAD_DOWN_RIGHT)) {
-                    mask |= (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT);
-                }
-                if (pads[port].dpadYAxis == -1 || anyPressed(port, RETRO_DEVICE_ID_JOYPAD_UP, Input::RETRO_DEVICE_ID_JOYPAD_UP_LEFT, Input::RETRO_DEVICE_ID_JOYPAD_UP_RIGHT)) {
-                    mask |= (1 << RETRO_DEVICE_ID_JOYPAD_UP);
-                }
-                if (pads[port].dpadYAxis == 1 || anyPressed(port, RETRO_DEVICE_ID_JOYPAD_DOWN, Input::RETRO_DEVICE_ID_JOYPAD_DOWN_LEFT, Input::RETRO_DEVICE_ID_JOYPAD_DOWN_RIGHT)) {
-                    mask |= (1 << RETRO_DEVICE_ID_JOYPAD_DOWN);
-                }
-                for (unsigned btn = 0; btn <= RETRO_DEVICE_ID_JOYPAD_R3; ++btn) {
-                    if (btn == RETRO_DEVICE_ID_JOYPAD_LEFT || btn == RETRO_DEVICE_ID_JOYPAD_RIGHT ||
-                        btn == RETRO_DEVICE_ID_JOYPAD_UP || btn == RETRO_DEVICE_ID_JOYPAD_DOWN) {
-                        continue;
-                    }
-                    if (anyPressed(port, btn)) {
-                        mask |= (1 << btn);
-                    }
-                }
-                return mask;
-            }
+            if (id >= RETROK_LAST) return 0;
+            return (keyboardKeys[id / 64].load(std::memory_order_relaxed) >> (id % 64)) & 1u;
 
-            switch (id) {
-                case RETRO_DEVICE_ID_JOYPAD_LEFT: {
-                    bool axis = pads[port].dpadXAxis == -1;
-                    bool buttons = anyPressed(
-                        port,
-                        RETRO_DEVICE_ID_JOYPAD_LEFT,
-                        Input::RETRO_DEVICE_ID_JOYPAD_DOWN_LEFT,
-                        Input::RETRO_DEVICE_ID_JOYPAD_UP_LEFT
-                    );
-                    return axis || buttons;
-                }
-                case RETRO_DEVICE_ID_JOYPAD_RIGHT: {
-                    bool axis = pads[port].dpadXAxis == 1;
-                    bool buttons = anyPressed(
-                        port,
-                        RETRO_DEVICE_ID_JOYPAD_RIGHT,
-                        Input::RETRO_DEVICE_ID_JOYPAD_UP_RIGHT,
-                        Input::RETRO_DEVICE_ID_JOYPAD_DOWN_RIGHT
-                    );
-                    return axis || buttons;
-                }
-                case RETRO_DEVICE_ID_JOYPAD_UP: {
-                    bool axis = pads[port].dpadYAxis == -1;
-                    bool buttons = anyPressed(
-                        port,
-                        RETRO_DEVICE_ID_JOYPAD_UP,
-                        Input::RETRO_DEVICE_ID_JOYPAD_UP_LEFT,
-                        Input::RETRO_DEVICE_ID_JOYPAD_UP_RIGHT
-                    );
-                    return axis || buttons;
-                }
-                case RETRO_DEVICE_ID_JOYPAD_DOWN: {
-                    bool axis = pads[port].dpadYAxis == 1;
-                    bool buttons = anyPressed(
-                        port,
-                        RETRO_DEVICE_ID_JOYPAD_DOWN,
-                        Input::RETRO_DEVICE_ID_JOYPAD_DOWN_LEFT,
-                        Input::RETRO_DEVICE_ID_JOYPAD_DOWN_RIGHT
-                    );
-                    return axis || buttons;
-                }
-                default:
-                    return anyPressed(port, id);
+        case RETRO_DEVICE_JOYPAD: {
+            const uint32_t buttons = pad.buttons.load(std::memory_order_relaxed);
+            if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return static_cast<int16_t>(buttons & 0xFFFFu);
+            if (id < 16 || (id >= RETRO_DEVICE_ID_JOYPAD_UP_LEFT && id <= RETRO_DEVICE_ID_JOYPAD_DOWN_RIGHT)) {
+                return (buttons & bit(id)) != 0;
             }
+            return 0;
         }
 
         case RETRO_DEVICE_ANALOG: {
-            switch (index) {
-                case RETRO_DEVICE_INDEX_ANALOG_LEFT:
-                    switch (id) {
-                        case RETRO_DEVICE_ID_ANALOG_X:
-                            return (int16_t) (pads[port].joypadLeftXAxis * MAX_RANGE_MOTION);
-                        case RETRO_DEVICE_ID_ANALOG_Y:
-                            return (int16_t) (pads[port].joypadLeftYAxis * MAX_RANGE_MOTION);
-                        default:
-                            return 0;
-                    }
-                case RETRO_DEVICE_INDEX_ANALOG_RIGHT:
-                    switch (id) {
-                        case RETRO_DEVICE_ID_ANALOG_X:
-                            return (int16_t) (pads[port].joypadRightXAxis * MAX_RANGE_MOTION);
-                        case RETRO_DEVICE_ID_ANALOG_Y:
-                            return (int16_t) (pads[port].joypadRightYAxis * MAX_RANGE_MOTION);
-                        default:
-                            return 0;
-                    }
-                case RETRO_DEVICE_INDEX_ANALOG_BUTTON:
-                    return anyPressed(port, id) ? MAX_RANGE_MOTION : 0;
-                default:
-                    return 0;
+            if (index == RETRO_DEVICE_INDEX_ANALOG_BUTTON) {
+                if (id >= 16) return 0;
+                return (pad.buttons.load(std::memory_order_relaxed) & bit(id)) ? MAX_RANGE_MOTION : 0;
             }
+            if (index > RETRO_DEVICE_INDEX_ANALOG_RIGHT || id > RETRO_DEVICE_ID_ANALOG_Y) return 0;
+            return unpack(pad.analog.load(std::memory_order_relaxed), index * 2 + id);
         }
 
         case RETRO_DEVICE_POINTER: {
-            // TODO... Here we should hanlde multitouch...
-            if (index > 0) {
-                return 0;
-            }
-
+            // TODO... Here we should handle multitouch...
+            if (index > 0) return 0;
+            const uint64_t pointer = pad.pointer.load(std::memory_order_relaxed);
             switch (id) {
-                case RETRO_DEVICE_ID_POINTER_PRESSED: {
-                    bool isXActive = pads[port].pointerScreenXAxis >= 0;
-                    bool isYActive = pads[port].pointerScreenYAxis >= 0;
-                    return (int16_t) (isXActive && isYActive ? 1 : 0);
-                }
-
-                case RETRO_DEVICE_ID_POINTER_X:
-                    return (int16_t) (2.0 * (pads[port].pointerScreenXAxis - 0.5f) * MAX_RANGE_MOTION);
-
-                case RETRO_DEVICE_ID_POINTER_Y:
-                    return (int16_t) (2.0 * (pads[port].pointerScreenYAxis - 0.5f) * MAX_RANGE_MOTION);
-
-                default:
-                    return 0;
+                case RETRO_DEVICE_ID_POINTER_PRESSED: return unpack(pointer, 2);
+                case RETRO_DEVICE_ID_POINTER_X: return unpack(pointer, 0);
+                case RETRO_DEVICE_ID_POINTER_Y: return unpack(pointer, 1);
+                default: return 0;
             }
         }
 
         default:
             return 0;
     }
+}
+
+void Input::publish(unsigned port) {
+    const GamePadState& pad = pads[port];
+    uint32_t buttons = pad.pressed;
+    const auto anyOf = [&](unsigned a, unsigned b, unsigned c) {
+        return (pad.pressed & (bit(a) | bit(b) | bit(c))) != 0;
+    };
+    const bool left = pad.dpadXAxis == -1 || anyOf(RETRO_DEVICE_ID_JOYPAD_LEFT, RETRO_DEVICE_ID_JOYPAD_DOWN_LEFT, RETRO_DEVICE_ID_JOYPAD_UP_LEFT);
+    const bool right = pad.dpadXAxis == 1 || anyOf(RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_UP_RIGHT, RETRO_DEVICE_ID_JOYPAD_DOWN_RIGHT);
+    const bool up = pad.dpadYAxis == -1 || anyOf(RETRO_DEVICE_ID_JOYPAD_UP, RETRO_DEVICE_ID_JOYPAD_UP_LEFT, RETRO_DEVICE_ID_JOYPAD_UP_RIGHT);
+    const bool down = pad.dpadYAxis == 1 || anyOf(RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_DOWN_LEFT, RETRO_DEVICE_ID_JOYPAD_DOWN_RIGHT);
+    buttons &= ~(bit(RETRO_DEVICE_ID_JOYPAD_LEFT) | bit(RETRO_DEVICE_ID_JOYPAD_RIGHT) |
+                 bit(RETRO_DEVICE_ID_JOYPAD_UP) | bit(RETRO_DEVICE_ID_JOYPAD_DOWN));
+    if (left) buttons |= bit(RETRO_DEVICE_ID_JOYPAD_LEFT);
+    if (right) buttons |= bit(RETRO_DEVICE_ID_JOYPAD_RIGHT);
+    if (up) buttons |= bit(RETRO_DEVICE_ID_JOYPAD_UP);
+    if (down) buttons |= bit(RETRO_DEVICE_ID_JOYPAD_DOWN);
+
+    const bool pointerActive = pad.pointerScreenXAxis >= 0 && pad.pointerScreenYAxis >= 0;
+    PublishedPad& out = published[port];
+    out.buttons.store(buttons, std::memory_order_relaxed);
+    out.analog.store(pack(toAxis(pad.joypadLeftXAxis), toAxis(pad.joypadLeftYAxis),
+                          toAxis(pad.joypadRightXAxis), toAxis(pad.joypadRightYAxis)),
+                     std::memory_order_relaxed);
+    out.pointer.store(pack(toAxis(2.0 * (pad.pointerScreenXAxis - 0.5)),
+                           toAxis(2.0 * (pad.pointerScreenYAxis - 0.5)),
+                           pointerActive ? 1 : 0, 0),
+                      std::memory_order_relaxed);
 }
 
 int Input::convertAndroidToLibretroKey(int keyCode) const {
@@ -223,14 +183,23 @@ int Input::convertAndroidToLibretroKey(int keyCode) const {
 void Input::onKeyboardEvent(bool down, unsigned key, uint32_t character, uint16_t modifiers) {
     if (key == RETROK_UNKNOWN || key >= RETROK_LAST) return;
     std::lock_guard<std::mutex> lock(padsMutex);
-    if (down) keyboardKeys.insert(key); else keyboardKeys.erase(key);
+    const uint64_t mask = uint64_t { 1 } << (key % 64);
+    if (down) {
+        keyboardKeys[key / 64].fetch_or(mask, std::memory_order_relaxed);
+    } else {
+        keyboardKeys[key / 64].fetch_and(~mask, std::memory_order_relaxed);
+    }
     keyboardEvents.push_back({down, key, character, modifiers});
+    hasKeyboardEvents.store(true, std::memory_order_release);
 }
 
 std::vector<Input::KeyboardEvent> Input::takeKeyboardEvents() {
+    // Called before every core run; skip the lock in the common case of no keyboard.
+    if (!hasKeyboardEvents.load(std::memory_order_acquire)) return {};
     std::lock_guard<std::mutex> lock(padsMutex);
     std::vector<KeyboardEvent> events;
     events.swap(keyboardEvents);
+    hasKeyboardEvents.store(false, std::memory_order_relaxed);
     return events;
 }
 
@@ -245,10 +214,13 @@ void Input::onKeyEvent(unsigned int port, int action, int keyCode) {
 
     std::lock_guard<std::mutex> lock(padsMutex);
     if (action == AKEY_EVENT_ACTION_DOWN) {
-        pads[port].pressedKeys.insert(retroKeyCode);
+        pads[port].pressed |= bit(retroKeyCode);
     } else if (action == AKEY_EVENT_ACTION_UP) {
-        pads[port].pressedKeys.erase(retroKeyCode);
+        pads[port].pressed &= ~bit(retroKeyCode);
+    } else {
+        return;
     }
+    publish(port);
 }
 
 void Input::onMotionEvent(int port, int motionSource, float xAxis, float yAxis) {
@@ -277,23 +249,22 @@ void Input::onMotionEvent(int port, int motionSource, float xAxis, float yAxis) 
             pads[port].pointerScreenXAxis = xAxis;
             pads[port].pointerScreenYAxis = yAxis;
             break;
+
+        default:
+            return;
     }
+    publish(port);
 }
 
 void Input::reset() {
     std::lock_guard<std::mutex> lock(padsMutex);
-    for (auto& pad : pads) pad = GamePadState();
-    keyboardKeys.clear();
+    for (unsigned port = 0; port < 4; ++port) {
+        pads[port] = GamePadState();
+        publish(port);
+    }
+    for (auto& word : keyboardKeys) word.store(0, std::memory_order_relaxed);
     keyboardEvents.clear();
-}
-
-template<typename... T>
-bool Input::anyPressed(unsigned int port, unsigned int id, T &... args) const {
-    return anyPressed(port, id) || anyPressed(port, args...);
-}
-
-bool Input::anyPressed(unsigned int port, unsigned int id) const {
-    return pads[port].pressedKeys.count(id) > 0;
+    hasKeyboardEvents.store(false, std::memory_order_relaxed);
 }
 
 } //namespace libretrodroid

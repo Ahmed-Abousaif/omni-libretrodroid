@@ -35,7 +35,7 @@ public:
     void reset();
     unsigned advanceFrames();
     void wait();
-    double getTimeStretchFactor();
+    double getTimeStretchFactor() const;
     bool usesExactContentRate() const { return exactContentRate; }
     bool usesVSync() const { return useVSync; }
     // Pace in software even when the screen rate matches content. Used when

@@ -40,7 +40,10 @@ void checkPacing() {
     libretrodroid::FPSSync matched(fps, 60, true);
     check(!matched.usesExactContentRate(), "A matching screen must stay display-paced");
     check(matched.advanceFrames() == 1, "Display pacing must run one core frame per refresh");
-    check(matched.getTimeStretchFactor() == fps / 60.0, "Display-paced handheld audio must be stretched");
+    // Once per 60 Hz refresh, the core makes 60 / fps seconds of audio every second.
+    check(matched.getTimeStretchFactor() == 60.0 / fps, "Display-paced handheld audio must be stretched");
+    matched.setSoftwarePace(true);
+    check(matched.getTimeStretchFactor() == 1.0, "Software pacing runs the core on its own clock, so no stretch");
 
     libretrodroid::FPSSync pacing(fps, 120, true);
     const auto start = libretrodroid::TimePoint{};
@@ -59,7 +62,7 @@ void checkPacing() {
 
     libretrodroid::FPSSync legacy(fps, 60);
     check(!legacy.usesExactContentRate() && legacy.advanceFrames() == 1, "Legacy display pacing changed");
-    check(legacy.getTimeStretchFactor() == fps / 60.0, "Legacy sample-rate calculation changed");
+    check(legacy.getTimeStretchFactor() == 60.0 / fps, "Legacy sample-rate calculation changed");
 }
 
 std::vector<int16_t> renderTone(int inputRate, int frequency, const std::vector<int>& blockSizes) {

@@ -127,7 +127,8 @@ void Audio::updateStretch(size_t frames) {
     }
 
     // Slow motion feeds samples at a fraction of the rate on purpose; measure against that rate.
-    const double expectedRate = inputSampleRate * std::min(1.0, playbackSpeed.load(std::memory_order_relaxed));
+    const double expectedRate = inputSampleRate * timeStretch.load(std::memory_order_relaxed)
+        * std::min(1.0, playbackSpeed.load(std::memory_order_relaxed));
     const double ratio = (static_cast<double>(stretchWindowFrames) / elapsed) / expectedRate;
     stretchWindowFrames = 0;
     stretchWindowStart = now;
@@ -224,7 +225,8 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream* stream, void* au
     const int32_t outputRate = stream->getSampleRate();
     const double correction = computeDynamicBufferConversionFactor(
         static_cast<double>(frames) / (outputRate > 0 ? outputRate : 48000));
-    const double step = baseConversionFactor * correction * playbackSpeed.load(std::memory_order_relaxed);
+    const double step = baseConversionFactor * timeStretch.load(std::memory_order_relaxed) * correction
+        * playbackSpeed.load(std::memory_order_relaxed);
     // Big audio bursts at fast-forward can exceed the input scratch buffer.
     const auto maxOutput = frames * step + 1.0 <= scratchFrames
         ? frames : std::max(1, static_cast<int32_t>((scratchFrames - 1) / step));

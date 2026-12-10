@@ -49,6 +49,8 @@ public:
 
     void write(const int16_t *data, size_t frames);
     void setPlaybackSpeed(double speed);
+    /** How much faster than the core's nominal sample rate audio arrives, from frame pacing. */
+    void setTimeStretch(double stretch) { timeStretch.store(stretch, std::memory_order_relaxed); }
     void setGameBoySmoothing(bool enabled) { gameBoySmoothing.store(enabled, std::memory_order_relaxed); }
 
 private:
@@ -94,6 +96,7 @@ private:
     double errorIntegral = 0.0;
 
     std::atomic<double> playbackSpeed { 1.0 };
+    std::atomic<double> timeStretch { 1.0 };
 
     std::unique_ptr<soundtouch::SoundTouch> soundTouch;
     std::atomic<bool> stretching { false };

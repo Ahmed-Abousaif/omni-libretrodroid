@@ -96,6 +96,16 @@ int16_t LibretroDroid::callback_set_input_state(
     return LibretroDroid::getInstance().handleSetInputState(port, device, index, id);
 }
 
+// Pacing can switch between display and software clocks after the stream is built (Vulkan MAILBOX).
+void LibretroDroid::updateAudioTimeStretch() {
+    if (!fpsSync) return;
+    const double stretch = fpsSync->getTimeStretchFactor();
+    if (stretch == appliedTimeStretch) return;
+    std::lock_guard<std::mutex> lock(audioLock);
+    appliedTimeStretch = stretch;
+    if (audio) audio->setTimeStretch(stretch);
+}
+
 void LibretroDroid::updateAudioSampleRateMultiplier() {
     // setFrameSpeed calls this from the UI thread while configureTiming may replace the stream.
     std::lock_guard<std::mutex> lock(audioLock);
@@ -120,7 +130,7 @@ void LibretroDroid::configureTiming(double coreFps, double coreSampleRate) {
     if (fpsSync->usesExactContentRate()) {
         LOGI("Handheld audio: %s at %.6f fps, %.0f Hz native audio", coreLibraryName.c_str(), coreFps, coreSampleRate);
     }
-    const auto inputSampleRate = static_cast<int32_t>(std::lround(coreSampleRate * fpsSync->getTimeStretchFactor()));
+    const auto inputSampleRate = static_cast<int32_t>(std::lround(coreSampleRate));
 
     {
         std::lock_guard<std::mutex> lock(audioLock);
@@ -133,6 +143,8 @@ void LibretroDroid::configureTiming(double coreFps, double coreSampleRate) {
             audioProfile
         );
         audio->setGameBoySmoothing(smoothGameBoySound);
+        appliedTimeStretch = fpsSync->getTimeStretchFactor();
+        audio->setTimeStretch(appliedTimeStretch);
         if (audioRunning) audio->start();
     }
     updateAudioSampleRateMultiplier();
@@ -707,6 +719,7 @@ void LibretroDroid::step() {
         vulkanRenderer->setAllowMailbox(!fpsSync->usesVSync() || nonBlockingVulkanPresent);
         fpsSync->setSoftwarePace(nonBlockingVulkanPresent || vulkanRenderer->isUsingMailbox());
     }
+    updateAudioTimeStretch();
 
     unsigned frames = 1;
     if (fpsSync) {

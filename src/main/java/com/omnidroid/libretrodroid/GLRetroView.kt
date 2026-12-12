@@ -48,7 +48,7 @@ import kotlin.properties.Delegates
 class GLRetroView(
     context: Context,
     private val data: GLRetroViewData,
-) : GLSurfaceView(context), LifecycleObserver {
+) : GLSurfaceView(context), LifecycleObserver, RetroViewListener {
 
     var audioEnabled: Boolean by Delegates.observable(true) { _, _, value ->
         LibretroDroid.setAudioEnabled(value)
@@ -90,6 +90,10 @@ class GLRetroView(
 
     private val rumbleEventsSubject = MutableSharedFlow<RumbleEvent>()
 
+    private val coreMessagesSubject = MutableSharedFlow<CoreMessage>(extraBufferCapacity = 8)
+
+    private val screenRefreshRate = ScreenRefreshRate(this)
+
     private var lifecycle: Lifecycle? = null
 
     init {
@@ -121,10 +125,12 @@ class GLRetroView(
         )
         LibretroDroid.setRumbleEnabled(data.rumbleEventsEnabled)
         LibretroDroid.setViewportAlignment(data.viewportAlignment.value)
+        screenRefreshRate.start()
     }
 
     @OnLifecycleEvent(Lifecycle.Event.ON_DESTROY)
     fun onDestroy() = catchExceptions {
+        screenRefreshRate.stop()
         LibretroDroid.destroy()
         lifecycle = null
     }
@@ -222,6 +228,8 @@ class GLRetroView(
     fun getRumbleEvents(): Flow<RumbleEvent> {
         return rumbleEventsSubject
     }
+
+    fun getCoreMessages(): Flow<CoreMessage> = coreMessagesSubject
 
     fun getControllers(): Array<Array<Controller>> {
         return LibretroDroid.getControllers()
@@ -346,6 +354,7 @@ class GLRetroView(
             Thread.currentThread().priority = Thread.MAX_PRIORITY
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
             LibretroDroid.onSurfaceChanged(width, height)
+            screenRefreshRate.apply()
         }
 
 
@@ -521,14 +530,19 @@ class GLRetroView(
             .associate { (key, value) -> key to value!! }
     }
 
-    /** This function gets called from the jni side.*/
-    private fun sendRumbleEvent(port: Int, strengthWeak: Float, strengthStrong: Float) {
+    override fun showCoreMessage(message: ByteArray, durationMillis: Int) {
+        coreMessagesSubject.tryEmit(CoreMessage(String(message), durationMillis))
+    }
+
+    override fun onContentFrameRate(framesPerSecond: Float) = screenRefreshRate.setContentRate(framesPerSecond)
+
+    override fun sendRumbleEvent(port: Int, strengthWeak: Float, strengthStrong: Float) {
         lifecycle?.coroutineScope?.launch {
             rumbleEventsSubject.emit(RumbleEvent(port, strengthWeak, strengthStrong))
         }
     }
 
-    private fun refreshAspectRatio() {
+    override fun refreshAspectRatio() {
         runOnEmulationThread(true) {
             LibretroDroid.refreshAspectRatio()
         }
@@ -552,6 +566,7 @@ class GLRetroView(
         const val ERROR_GL_NOT_COMPATIBLE = LibretroDroid.ERROR_GL_NOT_COMPATIBLE
         const val ERROR_SERIALIZATION = LibretroDroid.ERROR_SERIALIZATION
         const val ERROR_CHEAT = LibretroDroid.ERROR_CHEAT
+        const val ERROR_VULKAN_UNAVAILABLE = LibretroDroid.ERROR_VULKAN_UNAVAILABLE
         const val ERROR_GENERIC = LibretroDroid.ERROR_GENERIC
 
         private val TOUCH_EVENT_OUTSIDE = PointF(-10f, 10f)

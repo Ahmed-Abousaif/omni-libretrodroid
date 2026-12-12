@@ -24,6 +24,7 @@ namespace libretrodroid {
     int ERROR_GL_NOT_COMPATIBLE = 2;
     int ERROR_SERIALIZATION = 3;
     int ERROR_CHEAT = 4;
+    int ERROR_VULKAN_UNAVAILABLE = 5;
     int ERROR_GENERIC = -1;
 }
 

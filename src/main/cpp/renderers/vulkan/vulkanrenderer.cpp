@@ -104,13 +104,9 @@ bool VulkanRenderer::initialize() {
 
     initPipelineCache();
 
-    if (!createPipeline()) {
-        LOGE("Failed to create Vulkan graphics pipeline");
-        return false;
-    }
-
-    if (!createDescriptorObjects()) {
-        LOGE("Failed to create Vulkan descriptor objects");
+    const VulkanEffects::Output output { swapchainFormat, dynamicRenderingSupported ? VK_NULL_HANDLE : renderPass };
+    if (!effects.initialize(device, pipelineCache, output, MAX_FRAMES_IN_FLIGHT, pushDescriptorSupported)) {
+        LOGE("Failed to create Vulkan effects");
         return false;
     }
 
@@ -155,11 +151,51 @@ void VulkanRenderer::setAllowMailbox(bool allow) {
     }
 }
 
-void VulkanRenderer::setLinearFiltering(bool linear) {
-    if (useLinearFiltering != linear) {
-        useLinearFiltering = linear;
-        isDirtyFlag = true;
-        LOGI("VulkanRenderer filtering updated to %s", linear ? "LINEAR" : "NEAREST");
+void VulkanRenderer::setShader(const ShaderManager::Config& config) {
+    std::lock_guard<std::mutex> lock(outputsMutex);
+    pendingShader = config;
+    isDirtyFlag = true;
+}
+
+void VulkanRenderer::setBackground(const std::optional<ImmersiveMode::Config>& config) {
+    std::lock_guard<std::mutex> lock(outputsMutex);
+    pendingBackground = config;
+    backgroundChanged = true;
+    isDirtyFlag = true;
+}
+
+void VulkanRenderer::setSourceSize(uint32_t width, uint32_t height) {
+    sourceSize.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_relaxed);
+}
+
+/** Compiles the filter chosen since the last frame, and fits HD mode to the size of the frame. */
+void VulkanRenderer::applyPendingEffects() {
+    std::optional<ShaderManager::Config> shader;
+    std::optional<ImmersiveMode::Config> background;
+    bool updateBackground = false;
+    {
+        std::lock_guard<std::mutex> lock(outputsMutex);
+        shader.swap(pendingShader);
+        std::swap(updateBackground, backgroundChanged);
+        background = pendingBackground;
+    }
+    if (shader || updateBackground) {
+        waitQueueIdleLocked();
+        const auto start = std::chrono::steady_clock::now();
+        if (shader) effects.setShader(*shader);
+        if (updateBackground) effects.setBackground(background);
+        pipelineCacheDirty = true;
+        const double elapsed =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        LRDStats::notePipelineCompile(elapsed);
+        LOGI("Prepared screen effects in %.2f ms", elapsed);
+    }
+
+    const uint64_t size = sourceSize.load(std::memory_order_relaxed);
+    const VkExtent2D extent { static_cast<uint32_t>(size >> 32), static_cast<uint32_t>(size) };
+    if (extent.width != 0 && extent.height != 0 && effects.needsResize(extent)) {
+        waitQueueIdleLocked();
+        effects.resize(extent);
     }
 }
 
@@ -382,39 +418,9 @@ void VulkanRenderer::deinitialize() {
             }
         }
 
-        if (samplerLinear != VK_NULL_HANDLE) {
-            vkDestroySampler(device, samplerLinear, nullptr);
-            samplerLinear = VK_NULL_HANDLE;
-        }
-
-        if (samplerNearest != VK_NULL_HANDLE) {
-            vkDestroySampler(device, samplerNearest, nullptr);
-            samplerNearest = VK_NULL_HANDLE;
-        }
-
-
-        if (descriptorPool != VK_NULL_HANDLE) {
-            vkDestroyDescriptorPool(device, descriptorPool, nullptr);
-            descriptorPool = VK_NULL_HANDLE;
-        }
-
+        effects.deinitialize();
         savePipelineCache();
         destroyPipelineCache();
-
-        if (pipeline != VK_NULL_HANDLE) {
-            vkDestroyPipeline(device, pipeline, nullptr);
-            pipeline = VK_NULL_HANDLE;
-        }
-
-        if (pipelineLayout != VK_NULL_HANDLE) {
-            vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
-            pipelineLayout = VK_NULL_HANDLE;
-        }
-
-        if (descriptorSetLayout != VK_NULL_HANDLE) {
-            vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
-            descriptorSetLayout = VK_NULL_HANDLE;
-        }
 
         if (renderPass != VK_NULL_HANDLE) {
             vkDestroyRenderPass(device, renderPass, nullptr);
@@ -848,245 +854,6 @@ bool VulkanRenderer::createRenderPass() {
     return true;
 }
 
-bool VulkanRenderer::createPipeline() {
-    VkDevice device = VulkanContext::getInstance().getDevice();
-
-    VkDescriptorSetLayoutBinding binding {};
-    binding.binding = 0;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-
-    VkDescriptorSetLayoutCreateInfo dslInfo {};
-    dslInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslInfo.bindingCount = 1;
-    dslInfo.pBindings = &binding;
-    if (pushDescriptorSupported) {
-        dslInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-    }
-
-    VkResult res = vkCreateDescriptorSetLayout(device, &dslInfo, nullptr, &descriptorSetLayout);
-    if (res != VK_SUCCESS) {
-        LOGE("vkCreateDescriptorSetLayout failed: %d", res);
-        return false;
-    }
-
-    VkPushConstantRange pcr {};
-    pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-    pcr.offset = 0;
-    pcr.size = sizeof(PushConstants);
-
-    VkPipelineLayoutCreateInfo plInfo {};
-    plInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plInfo.setLayoutCount = 1;
-    plInfo.pSetLayouts = &descriptorSetLayout;
-    plInfo.pushConstantRangeCount = 1;
-    plInfo.pPushConstantRanges = &pcr;
-
-    res = vkCreatePipelineLayout(device, &plInfo, nullptr, &pipelineLayout);
-    if (res != VK_SUCCESS) {
-        LOGE("vkCreatePipelineLayout failed: %d", res);
-        return false;
-    }
-
-    VkShaderModuleCreateInfo vertSmInfo {};
-    vertSmInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    vertSmInfo.codeSize = quad_vert_spv_size;
-    vertSmInfo.pCode = quad_vert_spv;
-    VkShaderModule vertModule = VK_NULL_HANDLE;
-    res = vkCreateShaderModule(device, &vertSmInfo, nullptr, &vertModule);
-    if (res != VK_SUCCESS) {
-        LOGE("vkCreateShaderModule (vert) failed: %d", res);
-        return false;
-    }
-
-    VkShaderModuleCreateInfo fragSmInfo {};
-    fragSmInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    fragSmInfo.codeSize = quad_frag_spv_size;
-    fragSmInfo.pCode = quad_frag_spv;
-    VkShaderModule fragModule = VK_NULL_HANDLE;
-    res = vkCreateShaderModule(device, &fragSmInfo, nullptr, &fragModule);
-    if (res != VK_SUCCESS) {
-        LOGE("vkCreateShaderModule (frag) failed: %d", res);
-        vkDestroyShaderModule(device, vertModule, nullptr);
-        return false;
-    }
-
-    VkPipelineShaderStageCreateInfo shaderStages[2] = {};
-    shaderStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    shaderStages[0].module = vertModule;
-    shaderStages[0].pName = "main";
-
-    shaderStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    shaderStages[1].module = fragModule;
-    shaderStages[1].pName = "main";
-
-    VkPipelineVertexInputStateCreateInfo vertexInputInfo {};
-    vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-
-    VkPipelineInputAssemblyStateCreateInfo inputAssembly {};
-    inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    inputAssembly.primitiveRestartEnable = VK_FALSE;
-
-    VkPipelineViewportStateCreateInfo viewportState {};
-    viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewportState.viewportCount = 1;
-    viewportState.scissorCount = 1;
-
-    VkPipelineRasterizationStateCreateInfo rasterizer {};
-    rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
-    rasterizer.cullMode = VK_CULL_MODE_NONE;
-    rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    rasterizer.lineWidth = 1.0f;
-
-    VkPipelineMultisampleStateCreateInfo multisampling {};
-    multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-    VkPipelineColorBlendAttachmentState colorBlendAttachment {};
-    colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    colorBlendAttachment.blendEnable = VK_FALSE;
-
-    VkPipelineColorBlendStateCreateInfo colorBlending {};
-    colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    colorBlending.attachmentCount = 1;
-    colorBlending.pAttachments = &colorBlendAttachment;
-
-    VkDynamicState dynamicStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-    VkPipelineDynamicStateCreateInfo dynamicState {};
-    dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamicState.dynamicStateCount = 2;
-    dynamicState.pDynamicStates = dynamicStates;
-
-    VkGraphicsPipelineCreateInfo pipelineInfo {};
-    pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineInfo.stageCount = 2;
-    pipelineInfo.pStages = shaderStages;
-    pipelineInfo.pVertexInputState = &vertexInputInfo;
-    pipelineInfo.pInputAssemblyState = &inputAssembly;
-    pipelineInfo.pViewportState = &viewportState;
-    pipelineInfo.pRasterizationState = &rasterizer;
-    pipelineInfo.pMultisampleState = &multisampling;
-    pipelineInfo.pColorBlendState = &colorBlending;
-    pipelineInfo.pDynamicState = &dynamicState;
-    pipelineInfo.layout = pipelineLayout;
-    VkPipelineRenderingCreateInfoKHR renderingCreateInfo {};
-    if (dynamicRenderingSupported) {
-        renderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
-        renderingCreateInfo.colorAttachmentCount = 1;
-        renderingCreateInfo.pColorAttachmentFormats = &swapchainFormat;
-        pipelineInfo.renderPass = VK_NULL_HANDLE;
-        pipelineInfo.pNext = &renderingCreateInfo;
-    } else {
-        pipelineInfo.renderPass = renderPass;
-        pipelineInfo.subpass = 0;
-    }
-
-    auto compileStart = std::chrono::steady_clock::now();
-    res = vkCreateGraphicsPipelines(device, pipelineCache, 1, &pipelineInfo, nullptr, &pipeline);
-    auto compileEnd = std::chrono::steady_clock::now();
-    vkDestroyShaderModule(device, vertModule, nullptr);
-    vkDestroyShaderModule(device, fragModule, nullptr);
-
-    if (res != VK_SUCCESS) {
-        LOGE("vkCreateGraphicsPipelines failed: %d", res);
-        if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY || res == VK_ERROR_OUT_OF_HOST_MEMORY) {
-            LOGE("CRITICAL: Out of memory creating graphics pipeline");
-            VulkanContext::getInstance().logMemoryBudget();
-        }
-        return false;
-    }
-    pipelineCacheDirty = true;
-    double compileMs = std::chrono::duration<double, std::milli>(compileEnd - compileStart).count();
-    LRDStats::notePipelineCompile(compileMs);
-    LOGI("Compiled Vulkan graphics pipeline in %.2f ms", compileMs);
-    return true;
-}
-
-bool VulkanRenderer::createDescriptorObjects() {
-    VkDevice device = VulkanContext::getInstance().getDevice();
-
-    VkSamplerCreateInfo samplerLinearInfo {};
-    samplerLinearInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    samplerLinearInfo.magFilter = VK_FILTER_LINEAR;
-    samplerLinearInfo.minFilter = VK_FILTER_LINEAR;
-    samplerLinearInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    samplerLinearInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerLinearInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerLinearInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-
-    VkResult res = vkCreateSampler(device, &samplerLinearInfo, nullptr, &samplerLinear);
-    if (res != VK_SUCCESS) {
-        LOGE("vkCreateSampler (linear) failed: %d", res);
-        return false;
-    }
-
-    VkSamplerCreateInfo samplerNearestInfo {};
-    samplerNearestInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    samplerNearestInfo.magFilter = VK_FILTER_NEAREST;
-    samplerNearestInfo.minFilter = VK_FILTER_NEAREST;
-    samplerNearestInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    samplerNearestInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerNearestInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerNearestInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-
-    res = vkCreateSampler(device, &samplerNearestInfo, nullptr, &samplerNearest);
-    if (res != VK_SUCCESS) {
-        LOGE("vkCreateSampler (nearest) failed: %d", res);
-        return false;
-    }
-
-    if (pushDescriptorSupported) {
-        LOGI("Push descriptors supported: bypassing descriptor pool and set allocation");
-        return true;
-    }
-
-    VkDescriptorPoolSize poolSize {};
-    poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSize.descriptorCount = MAX_FRAMES_IN_FLIGHT * 4;
-
-    VkDescriptorPoolCreateInfo poolInfo {};
-    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.poolSizeCount = 1;
-    poolInfo.pPoolSizes = &poolSize;
-    poolInfo.maxSets = MAX_FRAMES_IN_FLIGHT * 4;
-
-    res = vkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool);
-    if (res != VK_SUCCESS) {
-        LOGE("vkCreateDescriptorPool failed: %d", res);
-        if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY || res == VK_ERROR_OUT_OF_HOST_MEMORY) {
-            LOGE("CRITICAL: Out of memory creating descriptor pool");
-            VulkanContext::getInstance().logMemoryBudget();
-        }
-        return false;
-    }
-
-    descriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
-    std::vector<VkDescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, descriptorSetLayout);
-    VkDescriptorSetAllocateInfo allocInfo {};
-    allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    allocInfo.descriptorPool = descriptorPool;
-    allocInfo.descriptorSetCount = MAX_FRAMES_IN_FLIGHT;
-    allocInfo.pSetLayouts = layouts.data();
-
-    res = vkAllocateDescriptorSets(device, &allocInfo, descriptorSets.data());
-    if (res != VK_SUCCESS) {
-        LOGE("vkAllocateDescriptorSets failed: %d", res);
-        if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY || res == VK_ERROR_OUT_OF_HOST_MEMORY) {
-            LOGE("CRITICAL: Out of memory allocating descriptor sets");
-            VulkanContext::getInstance().logMemoryBudget();
-        }
-        return false;
-    }
-
-    return true;
-}
-
 bool VulkanRenderer::createCommandBuffers() {
     VkDevice device = VulkanContext::getInstance().getDevice();
     uint32_t queueFamilyIndex = VulkanContext::getInstance().getQueueFamilyIndex();
@@ -1181,10 +948,10 @@ VulkanRenderer::DrawParams VulkanRenderer::computeDrawParams(
 
     DrawParams params;
     // Matrix column 0 = (m00, m10), column 1 = (m01, m11)
-    params.push.transform[0] = scaleX * cosTheta;
-    params.push.transform[1] = scaleX * sinTheta;
-    params.push.transform[2] = -scaleY * sinTheta;
-    params.push.transform[3] = scaleY * cosTheta;
+    params.push.matrix[0] = scaleX * cosTheta;
+    params.push.matrix[1] = scaleX * sinTheta;
+    params.push.matrix[2] = -scaleY * sinTheta;
+    params.push.matrix[3] = scaleY * cosTheta;
 
     params.push.offset[0] = logicalOffsetX * cosTheta - logicalOffsetY * sinTheta;
     params.push.offset[1] = logicalOffsetX * sinTheta + logicalOffsetY * cosTheta;
@@ -1223,41 +990,15 @@ VulkanRenderer::DrawParams VulkanRenderer::computeDrawParams(
 void VulkanRenderer::recordOutput(
     VkCommandBuffer cmd,
     const OutputTarget& target,
-    const struct retro_vulkan_image* image,
-    VkSampler sampler,
-    VkImageLayout imageLayout
+    const VulkanEffects::Texture& frame
 ) {
     const DrawParams& params = *target.params;
     auto drawQuad = [&]() {
-        if (image == nullptr || image->image_view == VK_NULL_HANDLE) return;
-        VkViewport vp { 0.0f, 0.0f, static_cast<float>(target.extent.width), static_cast<float>(target.extent.height), 0.0f, 1.0f };
-        vkCmdSetViewport(cmd, 0, 1, &vp);
-        vkCmdSetScissor(cmd, 0, 1, &params.scissor);
-
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-
-        if (pushDescriptorSupported && pfnCmdPushDescriptorSetKHR != nullptr) {
-            VkDescriptorImageInfo imageInfo {};
-            imageInfo.sampler = sampler;
-            imageInfo.imageView = image->image_view;
-            imageInfo.imageLayout = imageLayout;
-
-            VkWriteDescriptorSet write {};
-            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            write.dstSet = VK_NULL_HANDLE;
-            write.dstBinding = 0;
-            write.dstArrayElement = 0;
-            write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            write.pImageInfo = &imageInfo;
-
-            pfnCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &write);
-        } else {
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
+        if (frame.view == VK_NULL_HANDLE) return;
+        if (params.letterboxed && target.background) {
+            effects.drawBackground(cmd, *target.background, getContentBounds(), target.extent);
         }
-
-        vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushConstants), &params.push);
-        vkCmdDraw(cmd, 6, 1, 0, 0);
+        effects.drawFrame(cmd, frame, params.push, params.scissor, target.extent);
     };
 
     if (dynamicRenderingSupported && pfnCmdBeginRendering != nullptr) {
@@ -1628,6 +1369,7 @@ bool VulkanRenderer::renderFrame() {
     }
 
     applyPendingOutputs();
+    applyPendingEffects();
 
     // Wait on this slot's fence. Resetting is deferred until submission to avoid deadlock if acquire fails.
     VulkanContext::getInstance().waitForSyncFence();
@@ -1720,32 +1462,9 @@ bool VulkanRenderer::renderFrame() {
              currentImage ? (void*)(uintptr_t)currentImage->image_view : nullptr,
              swapchainExtent.width, swapchainExtent.height);
     }
-    VkSampler activeSampler = useLinearFiltering ? samplerLinear : samplerNearest;
     VkImageLayout targetLayout = (currentImage != nullptr && currentImage->image_layout != VK_IMAGE_LAYOUT_UNDEFINED)
                                  ? currentImage->image_layout
                                  : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-    if (currentImage != nullptr && currentImage->image_view != VK_NULL_HANDLE) {
-        // A core can destroy and recreate a view with the same numeric handle. Handle
-        // equality says nothing about its lifetime, so rewrite the descriptor after this
-        // frame slot's fence has completed. Push descriptors already bind each draw.
-        if (!pushDescriptorSupported || pfnCmdPushDescriptorSetKHR == nullptr) {
-            VkDescriptorImageInfo imageInfo {};
-            imageInfo.sampler = activeSampler;
-            imageInfo.imageView = currentImage->image_view;
-            imageInfo.imageLayout = targetLayout;
-
-            VkWriteDescriptorSet write {};
-            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            write.dstSet = descriptorSets[currentFrame];
-            write.dstBinding = 0;
-            write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            write.pImageInfo = &imageInfo;
-
-            vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
-        }
-    }
 
     if (pushConstantsDirty) {
         recomputePushConstants();
@@ -1800,6 +1519,13 @@ bool VulkanRenderer::renderFrame() {
         }
     }
 
+    VulkanEffects::Texture frame;
+    if (currentImage != nullptr) frame = { currentImage->image_view, targetLayout };
+    // The slot's fence has signaled, so its descriptor sets are free. They are rewritten every frame
+    // because a core can recreate a view under the same handle.
+    effects.beginFrame(currentFrame);
+    if (frame.view != VK_NULL_HANDLE) effects.recordPasses(cmd, frame, isLetterboxed);
+
     DrawParams mainParams;
     mainParams.push = cachedPush;
     mainParams.scissor = cachedScissor;
@@ -1811,7 +1537,10 @@ bool VulkanRenderer::renderFrame() {
     mainTarget.framebuffer = imageIndex < swapchainFramebuffers.size() ? swapchainFramebuffers[imageIndex] : VK_NULL_HANDLE;
     mainTarget.extent = swapchainExtent;
     mainTarget.params = &mainParams;
-    recordOutput(cmd, mainTarget, currentImage, activeSampler, targetLayout);
+    const VulkanEffects::QuadTransform wholeScreen =
+        computeDrawParams(Rect(0.0f, 0.0f, 1.0f, 1.0f), Rect(0.0f, 0.0f, 1.0f, 1.0f), currentTransform, swapchainExtent).push;
+    mainTarget.background = &wholeScreen;
+    recordOutput(cmd, mainTarget, frame);
 
     if (drawSecondary) {
         secondary.params = computeDrawParams(
@@ -1835,7 +1564,7 @@ bool VulkanRenderer::renderFrame() {
         secondaryTarget.framebuffer = secondaryIndex < secondary.framebuffers.size() ? secondary.framebuffers[secondaryIndex] : VK_NULL_HANDLE;
         secondaryTarget.extent = secondary.extent;
         secondaryTarget.params = &secondary.params;
-        recordOutput(cmd, secondaryTarget, currentImage, activeSampler, targetLayout);
+        recordOutput(cmd, secondaryTarget, frame);
     }
 
     if (timestampsSupported && timestampQueryPool != VK_NULL_HANDLE) {

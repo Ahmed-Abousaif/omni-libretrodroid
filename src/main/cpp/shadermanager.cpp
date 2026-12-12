@@ -1605,6 +1605,17 @@ ShaderManager::Chain ShaderManager::getShader(const ShaderManager::Config& confi
 }
 }
 
+std::unordered_map<std::string, std::string> ShaderManager::getParams(const Config& config) {
+    auto params = config.params;
+    switch (config.type) {
+        case Type::SHADER_UPSCALE_CUT: params.insert(cutUpscaleParams.begin(), cutUpscaleParams.end()); break;
+        case Type::SHADER_UPSCALE_CUT2: params.insert(cut2UpscaleParams.begin(), cut2UpscaleParams.end()); break;
+        case Type::SHADER_UPSCALE_CUT3: params.insert(cut3UpscaleParams.begin(), cut3UpscaleParams.end()); break;
+        default: break;
+    }
+    return params;
+}
+
 std::string ShaderManager::buildDefines(
     std::unordered_map<std::string, std::string> baseParams,
     std::unordered_map<std::string, std::string> customParams

@@ -96,6 +96,9 @@ private:
 
 public:
     static Chain getShader(const Config& config);
+
+    /** The parameters of an upscaling shader, with defaults for those not set. */
+    static std::unordered_map<std::string, std::string> getParams(const Config& config);
 };
 
 }

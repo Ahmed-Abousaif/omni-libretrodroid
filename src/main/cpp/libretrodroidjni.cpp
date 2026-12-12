@@ -76,13 +76,11 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_omnidroid_libretrodroid_LibretroD
 #include "utils/jnistring.h"
 #include "utils/adpf.h"
 
-namespace libretrodroid {
-
-extern "C" {
 #include "utils/utils.h"
 #include "../../libretro-common/include/libretro.h"
 #include "utils/libretrodroidexception.h"
-}
+
+namespace libretrodroid {
 
 extern "C" {
 
@@ -374,7 +372,12 @@ JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_onSurfaceC
     JNIEnv* env,
     jclass obj
 ) {
-    LibretroDroid::getInstance().onSurfaceCreated();
+    try {
+        LibretroDroid::getInstance().onSurfaceCreated();
+    } catch (libretrodroid::LibretroDroidError& exception) {
+        LOGE("Error in onSurfaceCreated: %s", exception.what());
+        JavaUtils::throwRetroException(env, exception.getErrorCode());
+    }
 }
 
 JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_onMotionEvent(
@@ -603,32 +606,49 @@ JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_pause(
 JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_step(
     JNIEnv* env,
     jclass obj,
-    jobject glRetroView
+    jobject listener
 ) {
-    LibretroDroid::getInstance().step();
+    auto& droid = LibretroDroid::getInstance();
+    droid.step();
+    if (listener == nullptr) return;
 
-    if (LibretroDroid::getInstance().requiresVideoRefresh()) {
-        LibretroDroid::getInstance().clearRequiresVideoRefresh();
-        if (glRetroView != nullptr) {
-            jclass cls = env->GetObjectClass(glRetroView);
-            jmethodID requestAspectRatioUpdate = env->GetMethodID(cls, "refreshAspectRatio", "()V");
-            env->CallVoidMethod(glRetroView, requestAspectRatioUpdate);
-        } else {
-            // Vulkan frontends step without a GL view. Consume geometry notifications on
-            // the same emulation thread instead of dropping them or polling after options.
-            LibretroDroid::getInstance().refreshAspectRatio();
-        }
+    // Resolved once: the interface is kept by the consumer rules and its class is never unloaded.
+    static const jclass type =
+        static_cast<jclass>(env->NewGlobalRef(env->FindClass("com/omnidroid/libretrodroid/RetroViewListener")));
+    static const jmethodID refreshAspectRatio = env->GetMethodID(type, "refreshAspectRatio", "()V");
+    static const jmethodID sendRumbleEvent = env->GetMethodID(type, "sendRumbleEvent", "(IFF)V");
+    static const jmethodID showCoreMessage = env->GetMethodID(type, "showCoreMessage", "([BI)V");
+    static const jmethodID onContentFrameRate = env->GetMethodID(type, "onContentFrameRate", "(F)V");
+
+    if (droid.requiresVideoRefresh()) {
+        droid.clearRequiresVideoRefresh();
+        env->CallVoidMethod(listener, refreshAspectRatio);
     }
 
-    if (LibretroDroid::getInstance().isRumbleEnabled()) {
-        LibretroDroid::getInstance().handleRumbleUpdates([&](int port, float weak, float strong) {
-            if (glRetroView != nullptr) {
-                jclass cls = env->GetObjectClass(glRetroView);
-                jmethodID sendRumbleStrengthMethodID = env->GetMethodID(cls, "sendRumbleEvent", "(IFF)V");
-                env->CallVoidMethod(glRetroView, sendRumbleStrengthMethodID, port, weak, strong);
-            }
-        });
+    droid.handleRumbleUpdates([&](int port, float weak, float strong) {
+        env->CallVoidMethod(listener, sendRumbleEvent, port, weak, strong);
+    });
+
+    const float frameRate = droid.takeContentFrameRateChange();
+    if (frameRate > 0.0f) env->CallVoidMethod(listener, onContentFrameRate, frameRate);
+
+    for (const auto& message : Environment::getInstance().takeMessages()) {
+        // Bytes rather than a string, because the text can hold characters NewStringUTF rejects.
+        const auto length = static_cast<jsize>(message.text.size());
+        jbyteArray text = env->NewByteArray(length);
+        if (text == nullptr) return;
+        env->SetByteArrayRegion(text, 0, length, reinterpret_cast<const jbyte*>(message.text.data()));
+        env->CallVoidMethod(listener, showCoreMessage, text, static_cast<jint>(message.durationMillis));
+        env->DeleteLocalRef(text);
     }
+}
+
+JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setScreenRefreshRate(
+    JNIEnv* env,
+    jclass obj,
+    jfloat refreshRate
+) {
+    LibretroDroid::getInstance().setScreenRefreshRate(refreshRate);
 }
 
 JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setRumbleEnabled(

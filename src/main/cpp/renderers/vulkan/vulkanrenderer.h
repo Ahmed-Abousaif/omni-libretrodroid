@@ -4,6 +4,7 @@
 #include <vulkan/vulkan.h>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <utility>
 #include <thread>
@@ -16,6 +17,7 @@
 #include "../../vulkan/vulkancontext.h"
 #include "../../vulkan/vulkanshaders.h"
 #include "../../utils/rect.h"
+#include "vulkaneffects.h"
 
 #ifndef VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME
 #define VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME "VK_KHR_push_descriptor"
@@ -154,8 +156,11 @@ public:
     void setAllowMailbox(bool allow);
     bool isUsingMailbox() const { return usingMailbox; }
 
-    void setLinearFiltering(bool linear);
-    bool isLinearFiltering() const { return useLinearFiltering; }
+    // Screen effects. Thread-safe; applied on the next frame.
+    void setShader(const ShaderManager::Config& config);
+    void setBackground(const std::optional<ImmersiveMode::Config>& config);
+    /** Size of the core's frames, which HD mode works at. */
+    void setSourceSize(uint32_t width, uint32_t height);
 
     void setCacheDirectory(const std::string& dir);
     void savePipelineCache();
@@ -196,8 +201,6 @@ private:
     bool createSwapchain();
     void destroySwapchain();
     bool createRenderPass();
-    bool createPipeline();
-    bool createDescriptorObjects();
     bool createCommandBuffers();
     bool createSyncObjects();
     void ensureRenderFinishedSemaphores(uint32_t count);
@@ -212,12 +215,8 @@ private:
     void stopAsyncWorker();
     void asyncWorkerLoop();
 
-    struct PushConstants {
-        float transform[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
-        float offset[2] = { 0.0f, 0.0f };
-    };
     struct DrawParams {
-        PushConstants push {};
+        VulkanEffects::QuadTransform push {};
         VkRect2D scissor { { 0, 0 }, { 0, 0 } };
         bool letterboxed = true;
     };
@@ -227,6 +226,8 @@ private:
         VkFramebuffer framebuffer = VK_NULL_HANDLE;
         VkExtent2D extent { 0, 0 };
         const DrawParams* params = nullptr;
+        /** Covers the output with the dynamic background. Null leaves the borders black. */
+        const VulkanEffects::QuadTransform* background = nullptr;
     };
     /** Second screen: its own surface and swapchain, drawn in the main frame's submission. */
     struct SecondaryOutput {
@@ -249,10 +250,10 @@ private:
     void recomputePushConstants();
     static Rect fitContent(float displayW, float displayH, float aspect, Rect viewport, bool stretch, unsigned int alignment);
     static DrawParams computeDrawParams(Rect visible, Rect crop, VkSurfaceTransformFlagBitsKHR transform, VkExtent2D extent);
-    void recordOutput(VkCommandBuffer cmd, const OutputTarget& target, const struct retro_vulkan_image* image,
-                      VkSampler sampler, VkImageLayout imageLayout);
+    void recordOutput(VkCommandBuffer cmd, const OutputTarget& target, const VulkanEffects::Texture& frame);
 
     void applyPendingOutputs();
+    void applyPendingEffects();
     bool createSecondaryOutput(ANativeWindow* window);
     bool createSecondarySwapchain();
     void destroySecondarySwapchain();
@@ -276,18 +277,10 @@ private:
     std::vector<VkFramebuffer> swapchainFramebuffers;
 
     VkRenderPass renderPass = VK_NULL_HANDLE;
-    VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
-    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE;
+    VulkanEffects effects;
     std::string cacheDirectory;
     bool pipelineCacheDirty = false;
-
-    VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
-    std::vector<VkDescriptorSet> descriptorSets;
-    VkSampler samplerLinear = VK_NULL_HANDLE;
-    VkSampler samplerNearest = VK_NULL_HANDLE;
-    bool useLinearFiltering = true;
 
     // Matches VulkanContext::MAX_SYNC_INDEX.
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 3;
@@ -296,12 +289,17 @@ private:
     VkCommandPool commandPools[MAX_FRAMES_IN_FLIGHT] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
     VkCommandBuffer commandBuffers[MAX_FRAMES_IN_FLIGHT] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
 
-    PushConstants cachedPush {};
+    VulkanEffects::QuadTransform cachedPush {};
     VkRect2D cachedScissor { { 0, 0 }, { 0, 0 } };
     Rect sourceCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
     SecondaryOutput secondary {};
 
     std::mutex outputsMutex;
+    std::optional<ShaderManager::Config> pendingShader = ShaderManager::Config { ShaderManager::Type::SHADER_DEFAULT, {} };
+    std::optional<ImmersiveMode::Config> pendingBackground;
+    bool backgroundChanged = false;
+    /** Width in the high half, height in the low half. */
+    std::atomic<uint64_t> sourceSize { 0 };
     bool pendingSecondary = false;
     ANativeWindow* pendingSecondaryWindow = nullptr;
     Rect pendingSecondaryCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);

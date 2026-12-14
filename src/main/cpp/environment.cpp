@@ -86,6 +86,7 @@ void Environment::deinitialize() {
     systemTimingSampleRate = 0.0;
 
     rumbleStates.fill(libretrodroid::RumbleState {});
+    takeMessages();
 
     {
         std::lock_guard<std::mutex> lock(memoryMapMutex);
@@ -300,10 +301,15 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             return true;
         }
 
+        case RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION:
+            *static_cast<unsigned*>(data) = 1;
+            return true;
+
         case RETRO_ENVIRONMENT_SET_MESSAGE: {
             const auto* msg = static_cast<const struct retro_message*>(data);
             if (msg && msg->msg) {
                 LOGI("Core SET_MESSAGE: %s (frames: %u)", msg->msg, msg->frames);
+                addMessage(msg->msg, msg->frames * 1000 / 60);
             }
             return true;
         }
@@ -312,6 +318,12 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             const auto* msg = static_cast<const struct retro_message_ext*>(data);
             if (msg && msg->msg) {
                 LOGI("Core SET_MESSAGE_EXT: %s (duration: %u ms)", msg->msg, msg->duration);
+                // Status and progress messages repeat many times a second, for an on-screen display we don't have.
+                const bool notification = msg->type == RETRO_MESSAGE_TYPE_NOTIFICATION ||
+                                          msg->type == RETRO_MESSAGE_TYPE_NOTIFICATION_ALT;
+                if (notification && msg->target != RETRO_MESSAGE_TARGET_LOG && msg->level != RETRO_LOG_DEBUG) {
+                    addMessage(msg->msg, msg->duration);
+                }
             }
             return true;
         }
@@ -893,6 +905,17 @@ bool Environment::isScreenRotationUpdated() const {
 
 void Environment::clearScreenRotationUpdated() {
     screenRotationUpdated = false;
+}
+
+void Environment::addMessage(const char* text, unsigned durationMillis) {
+    constexpr size_t MAX_PENDING = 8;
+    std::lock_guard<std::mutex> lock(messagesMutex);
+    if (messages.size() < MAX_PENDING) messages.push_back({ text, durationMillis });
+}
+
+std::vector<Environment::CoreMessage> Environment::takeMessages() {
+    std::lock_guard<std::mutex> lock(messagesMutex);
+    return std::exchange(messages, {});
 }
 
 std::array<libretrodroid::RumbleState, 4>& Environment::getLastRumbleStates() {

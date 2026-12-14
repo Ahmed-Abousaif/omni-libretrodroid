@@ -132,6 +132,11 @@ public:
     void changeDisk(unsigned int index);
 
     void setRumbleEnabled(bool enabled);
+
+    void setScreenRefreshRate(float refreshRate) { pendingRefreshRate.store(refreshRate); }
+
+    /** The game's frame rate if it changed since the last call, otherwise 0. */
+    float takeContentFrameRateChange();
     void setNonBlockingVulkanPresent(bool enabled);
     void setAsyncVulkanPresentation(bool enabled);
     bool isAsyncVulkanPresentation() const;
@@ -177,6 +182,7 @@ private:
     void applyDualScreenOutputs();
     void updateAudioSampleRateMultiplier();
     void updateAudioTimeStretch();
+    void applyScreenRefreshRate();
     void configureTiming(double coreFps, double coreSampleRate);
     void applySystemTimingChange();
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
@@ -214,6 +220,9 @@ private:
     unsigned int viewportAlignment = V_ALIGN_CENTER;
     bool stretchViewport = false;
     std::string cacheDirectory;
+    std::atomic<float> pendingRefreshRate { 0.0f };
+    double reportedContentFps = 0.0;
+    bool exactFrameTiming = false;
     float screenRefreshRate = 60.0;
     int openglESVersion = 2;
     bool skipDuplicateFrames = false;

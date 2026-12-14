@@ -69,4 +69,4 @@ omni-libretrodroid/
 ---
 
 ## 📄 License
-Omni-Libretrodroid is proprietary and closed source. All rights reserved.
+Omni-Libretrodroid is free software under the [GNU General Public License v3.0](LICENSE), or any later version. It is based on [LibretroDroid](https://github.com/Swordfish90/LibretroDroid) by Filippo Scognamiglio, which uses the same license.

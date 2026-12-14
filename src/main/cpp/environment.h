@@ -30,6 +30,7 @@
 #include <deque>
 #include <mutex>
 #include <functional>
+#include <utility>
 
 #include "../../libretro-common/include/libretro.h"
 #include "log.h"
@@ -111,6 +112,14 @@ public:
     double getSystemTimingFps() const;
     double getSystemTimingSampleRate() const;
 
+    struct CoreMessage {
+        std::string text;
+        unsigned durationMillis;
+    };
+    void addMessage(const char* text, unsigned durationMillis);
+    /** Messages since the last call, for the player. */
+    std::vector<CoreMessage> takeMessages();
+
     std::array<libretrodroid::RumbleState, 4> & getLastRumbleStates();
 
     const std::vector<struct Variable> getVariables() const;
@@ -163,6 +172,9 @@ private:
     double systemTimingSampleRate = 0.0;
 
     std::array<libretrodroid::RumbleState, 4> rumbleStates;
+
+    std::mutex messagesMutex;
+    std::vector<CoreMessage> messages;
 
     std::unordered_map<std::string, struct Variable> variables;
     bool dirtyVariables = false;

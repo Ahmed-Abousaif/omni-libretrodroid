@@ -126,7 +126,8 @@ void LibretroDroid::configureTiming(double coreFps, double coreSampleRate) {
         if (coreLibraryName == "Gambatte") audioProfile = Audio::Profile::GameBoy;
         if (coreLibraryName == "mGBA") audioProfile = Audio::Profile::GameBoyAdvance;
     }
-    fpsSync = std::make_unique<FPSSync>(coreFps, screenRefreshRate, audioProfile != Audio::Profile::Legacy);
+    exactFrameTiming = audioProfile != Audio::Profile::Legacy;
+    fpsSync = std::make_unique<FPSSync>(coreFps, screenRefreshRate, exactFrameTiming);
     if (fpsSync->usesExactContentRate()) {
         LOGI("Handheld audio: %s at %.6f fps, %.0f Hz native audio", coreLibraryName.c_str(), coreFps, coreSampleRate);
     }
@@ -150,6 +151,22 @@ void LibretroDroid::configureTiming(double coreFps, double coreSampleRate) {
     updateAudioSampleRateMultiplier();
 
     VulkanContext::getInstance().setTargetFrameRate(static_cast<float>(coreFps));
+}
+
+// The display can change its rate after the game asks for its own, or in a battery saver.
+void LibretroDroid::applyScreenRefreshRate() {
+    const float refreshRate = pendingRefreshRate.exchange(0.0f);
+    if (!fpsSync || refreshRate <= 0.0f || std::abs(refreshRate - screenRefreshRate) < 0.5f) return;
+    LOGI("Screen refresh rate changed: %.2f -> %.2f Hz", screenRefreshRate, refreshRate);
+    screenRefreshRate = refreshRate;
+    // The audio stream stays; updateAudioTimeStretch() follows the new pacing.
+    fpsSync = std::make_unique<FPSSync>(contentFps, screenRefreshRate, exactFrameTiming);
+}
+
+float LibretroDroid::takeContentFrameRateChange() {
+    if (contentFps == reportedContentFps) return 0.0f;
+    reportedContentFps = contentFps;
+    return static_cast<float>(contentFps);
 }
 
 void LibretroDroid::applySystemTimingChange() {
@@ -177,6 +194,8 @@ void LibretroDroid::resetGlobalVariables() {
     audioRunning = false;
     contentFps = 0.0;
     contentSampleRate = 0.0;
+    reportedContentFps = 0.0;
+    pendingRefreshRate = 0.0f;
     pendingAudioFrames = 0;
     video = nullptr;
     vulkanRenderer = nullptr;
@@ -326,16 +345,22 @@ void LibretroDroid::onSurfaceCreated() {
         LOGI("Initializing Vulkan rendering in onSurfaceCreated");
         if (!VulkanContext::getInstance().ensureInitialized()) {
             LOGE("Failed to ensure VulkanContext is initialized in onSurfaceCreated");
-            return;
+            throw LibretroDroidError("Vulkan is not available", ERROR_VULKAN_UNAVAILABLE);
         }
         vulkanRenderer = std::make_unique<VulkanRenderer>();
         vulkanRenderer->setAsyncPresentation(asyncVulkanPresentation);
         if (!cacheDirectory.empty()) {
             vulkanRenderer->setCacheDirectory(cacheDirectory);
         }
-        vulkanRenderer->initialize();
-        auto shaders = ShaderManager::getShader(fragmentShaderConfig);
-        vulkanRenderer->setLinearFiltering(shaders.linearTexture);
+        // Chosen up front, or the first frame would have to recreate the swapchain.
+        if (fpsSync) vulkanRenderer->setAllowMailbox(!fpsSync->usesVSync() || nonBlockingVulkanPresent);
+        if (!vulkanRenderer->initialize()) {
+            vulkanRenderer->deinitialize();
+            vulkanRenderer = nullptr;
+            throw LibretroDroidError("Unable to draw with Vulkan", ERROR_VULKAN_UNAVAILABLE);
+        }
+        vulkanRenderer->setShader(fragmentShaderConfig);
+        if (immersiveModeEnabled) vulkanRenderer->setBackground(immersiveModeConfig);
         vulkanRenderer->updateAspectRatio(getAspectRatio());
         vulkanRenderer->updateViewport(viewportRect, stretchViewport);
         vulkanRenderer->updateViewportAlignment(viewportAlignment);
@@ -472,7 +497,7 @@ void LibretroDroid::create(
     screenRefreshRate = refreshRate;
     skipDuplicateFrames = duplicateFrames;
     allowFrameCatchUp = frameCatchUp;
-    immersiveModeEnabled = GLESVersion >= 3 && GLESVersion != 5 && immersiveModeConfig.has_value();
+    immersiveModeEnabled = GLESVersion >= 3 && immersiveModeConfig.has_value();
     this->immersiveModeConfig = immersiveModeConfig.value_or(ImmersiveMode::Config{});
     audioEnabled = true;
     frameSpeed = 1.0;
@@ -709,6 +734,7 @@ void LibretroDroid::step() {
     std::unique_lock<std::mutex> lock(coreLock);
     const auto stepStart = std::chrono::steady_clock::now();
     applyDualScreenOutputs();
+    applyScreenRefreshRate();
 
     if (vulkanRenderer && fpsSync) {
         // FIFO present blocks inside the queue lock for a full refresh. A core
@@ -886,8 +912,7 @@ void LibretroDroid::setShaderConfig(ShaderManager::Config shaderConfig) {
         video->updateShaderType(fragmentShaderConfig);
     }
     if (vulkanRenderer) {
-        auto shaders = ShaderManager::getShader(fragmentShaderConfig);
-        vulkanRenderer->setLinearFiltering(shaders.linearTexture);
+        vulkanRenderer->setShader(fragmentShaderConfig);
     }
 }
 
@@ -918,6 +943,7 @@ void LibretroDroid::handleVideoRefresh(
              s_refreshLogCount, data, width, height, pitch);
     }
     if (vulkanRenderer && data != nullptr) {
+        vulkanRenderer->setSourceSize(width, height);
         VulkanContext::getInstance().markNewFrame();
     }
     if (video) {

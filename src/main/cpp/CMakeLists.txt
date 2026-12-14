@@ -104,6 +104,8 @@ add_library(libretrodroid SHARED
         vulkan/vulkanshaders.h
         vulkan/vulkancontext.h
         vulkan/vulkancontext.cpp
+        renderers/vulkan/vulkaneffects.h
+        renderers/vulkan/vulkaneffects.cpp
         renderers/vulkan/vulkanrenderer.h
         renderers/vulkan/vulkanrenderer.cpp
         nativehooks.h

@@ -410,6 +410,8 @@ void LibretroDroid::onSurfaceCreated() {
     );
 
     video = std::unique_ptr<Video>(newVideo);
+    // The layout starts square; give it the game's shape now, before anyone asks for its bounds.
+    video->updateAspectRatio(getAspectRatio());
     video->updateViewportSize(viewportRect, stretchViewport);
     {
         std::lock_guard<std::mutex> outputs(outputsLock);

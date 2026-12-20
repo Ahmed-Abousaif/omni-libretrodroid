@@ -802,8 +802,14 @@ void LibretroDroid::step() {
                 gpuTimeMs = vulkanRenderer->getLastGpuTimeMs();
             }
         }
-    } else if (video && !video->rendersInVideoCallback()) {
-        video->renderFrame();
+    } else if (video) {
+        if (coreRuns == 0) {
+            // Slow motion (and pacing) can skip the core for a whole refresh. GLSurfaceView still
+            // swaps buffers afterwards, so draw the last frame again or the screen flickers.
+            video->redrawLastFrame();
+        } else if (!video->rendersInVideoCallback()) {
+            video->renderFrame();
+        }
     }
 
     if (profiling) {

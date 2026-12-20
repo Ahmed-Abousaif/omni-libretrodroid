@@ -91,6 +91,12 @@ public:
 
     void renderFrame();
 
+    /**
+     * Draws the last game frame again, even when duplicate frames are skipped. GLSurfaceView swaps
+     * buffers after every draw call, so a refresh that draws nothing shows a stale or blank buffer.
+     */
+    void redrawLastFrame();
+
     void onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch);
 
     uintptr_t getCurrentFramebuffer() {

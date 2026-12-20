@@ -138,6 +138,11 @@ void Video::updateProgram() {
     renderer->setShaders(shaders);
 }
 
+void Video::redrawLastFrame() {
+    isDirty = true;
+    renderFrame();
+}
+
 void Video::renderFrame() {
     if (skipDuplicateFrames && !isDirty) return;
     isDirty = false;

@@ -770,6 +770,7 @@ void LibretroDroid::step() {
     const auto coreRuns = static_cast<size_t>(scheduledRuns);
     frameSpeedRemainder = scheduledRuns - static_cast<double>(coreRuns);
 
+    if (video) video->beginRefresh();
     for (size_t i = 0; i < coreRuns; i++) {
         for (const auto& event : input.takeKeyboardEvents()) {
             Environment::getInstance().dispatchKeyboardEvent(event.down, event.key, event.character, event.modifiers);
@@ -802,14 +803,11 @@ void LibretroDroid::step() {
                 gpuTimeMs = vulkanRenderer->getLastGpuTimeMs();
             }
         }
-    } else if (video) {
-        if (coreRuns == 0) {
-            // Slow motion (and pacing) can skip the core for a whole refresh. GLSurfaceView still
-            // swaps buffers afterwards, so draw the last frame again or the screen flickers.
-            video->redrawLastFrame();
-        } else if (!video->rendersInVideoCallback()) {
-            video->renderFrame();
-        }
+    } else if (video && !video->drewThisRefresh()) {
+        // Software cores are always drawn here. Hardware ones draw in the video callback, unless the
+        // core was skipped for this refresh (slow motion, pacing) or ran without a new picture.
+        // GLSurfaceView swaps buffers either way, so draw the last frame again or an older one shows.
+        video->redrawLastFrame();
     }
 
     if (profiling) {

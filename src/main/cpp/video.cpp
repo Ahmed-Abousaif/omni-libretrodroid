@@ -146,6 +146,7 @@ void Video::redrawLastFrame() {
 void Video::renderFrame() {
     if (skipDuplicateFrames && !isDirty) return;
     isDirty = false;
+    drewFrame = true;
 
     // Save previous OpenGL state to protect against cores (like Dolphin) that maintain active context state
     GLint prevFbo = 0;

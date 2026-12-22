@@ -114,6 +114,8 @@ public:
     void onKeyboardEvent(bool down, unsigned key, uint32_t character, uint16_t modifiers);
     void onMotionEvent(unsigned int port, unsigned int source, float xAxis, float yAxis);
     void onTouchEvent(float xAxis, float yAxis);
+    /** What the core would read from input_state right now (0 while input is inactive). */
+    int16_t readInputState(unsigned port, unsigned device, unsigned index, unsigned id);
 
     void refreshAspectRatio();
     float getAspectRatio();

@@ -990,6 +990,10 @@ int16_t LibretroDroid::handleSetInputState(
     return 0;
 }
 
+int16_t LibretroDroid::readInputState(unsigned port, unsigned device, unsigned index, unsigned id) {
+    return handleSetInputState(port, device, index, id);
+}
+
 uintptr_t LibretroDroid::handleGetCurrentFrameBuffer() {
     if (video) {
         return video->getCurrentFramebuffer();

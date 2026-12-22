@@ -18,6 +18,7 @@ import androidx.lifecycle.LifecycleOwner;
 
 final class AndroidMotionSensors implements DefaultLifecycleObserver, SensorEventListener {
     private static AndroidMotionSensors current;
+    private static int stickMode = LibretroDroid.MOTION_STICK_AUTO;
 
     private final View view;
     private final Lifecycle lifecycle;
@@ -26,6 +27,9 @@ final class AndroidMotionSensors implements DefaultLifecycleObserver, SensorEven
     private final Channel accelerometer;
     private final Channel gyroscope;
     private boolean resumed;
+    // Accelerometer reading (screen axes) treated as "flat" after recenter(); null = true flat.
+    private float[] center;
+    private int centerRotation;
 
     private AndroidMotionSensors(View view, Lifecycle lifecycle, SensorManager manager) {
         this.view = view;
@@ -47,6 +51,44 @@ final class AndroidMotionSensors implements DefaultLifecycleObserver, SensorEven
         LibretroDroid.setMotionSensorProvider(sensors);
         current = sensors;
         lifecycle.addObserver(sensors);
+        sensors.applyStickMode();
+    }
+
+    static void setStickMode(int mode) {
+        stickMode = mode;
+        if (current != null) current.applyStickMode();
+    }
+
+    static boolean isStickActive() {
+        return current != null && current.usesStick();
+    }
+
+    static boolean recenterCurrent() {
+        return current != null && current.recenter();
+    }
+
+    private boolean usesStick() {
+        return stickMode == LibretroDroid.MOTION_STICK_ALWAYS
+                || (stickMode == LibretroDroid.MOTION_STICK_AUTO && accelerometer.sensor == null);
+    }
+
+    private void applyStickMode() {
+        LibretroDroid.setMotionStickFallback(current == this && usesStick());
+    }
+
+    /** Treats the current device pose as level, so games can be played while holding it at an angle. */
+    synchronized boolean recenter() {
+        if (accelerometer.registeredPeriod == 0) return false;
+        float[] raw = accelerometer.raw;
+        center = new float[] {raw[0], raw[1], raw[2]};
+        centerRotation = currentRotation();
+        updateValues(accelerometer);
+        return true;
+    }
+
+    private int currentRotation() {
+        Display display = view.getDisplay();
+        return display != null ? display.getRotation() : Surface.ROTATION_0;
     }
 
     @Override
@@ -72,6 +114,7 @@ final class AndroidMotionSensors implements DefaultLifecycleObserver, SensorEven
         lifecycle.removeObserver(this);
         if (current == this) {
             LibretroDroid.setMotionSensorProvider(null);
+            LibretroDroid.setMotionStickFallback(false);
             current = null;
         }
         synchronized (this) {
@@ -107,6 +150,7 @@ final class AndroidMotionSensors implements DefaultLifecycleObserver, SensorEven
             manager.unregisterListener(this, channel.sensor);
             channel.registeredPeriod = 0;
             channel.values[0] = channel.values[1] = channel.values[2] = 0f;
+            channel.raw[0] = channel.raw[1] = channel.raw[2] = 0f;
         }
         if (period == 0) return true;
 
@@ -128,31 +172,81 @@ final class AndroidMotionSensors implements DefaultLifecycleObserver, SensorEven
         Channel channel = gyro ? gyroscope : accelerometer;
         if (channel.registeredPeriod == 0 || event.timestamp < channel.startedAt) return;
 
-        Display display = view.getDisplay();
-        int rotation = display != null ? display.getRotation() : Surface.ROTATION_0;
+        int rotation = currentRotation();
         float unit = gyro ? 1f : SensorManager.STANDARD_GRAVITY;
         float x = event.values[0] / unit;
         float y = event.values[1] / unit;
+        float[] raw = channel.raw;
         // Express device-fixed readings in screen coordinates (right, up, out of screen).
         switch (rotation) {
             case Surface.ROTATION_90:
-                channel.values[0] = -y;
-                channel.values[1] = x;
+                raw[0] = -y;
+                raw[1] = x;
                 break;
             case Surface.ROTATION_180:
-                channel.values[0] = -x;
-                channel.values[1] = -y;
+                raw[0] = -x;
+                raw[1] = -y;
                 break;
             case Surface.ROTATION_270:
-                channel.values[0] = y;
-                channel.values[1] = -x;
+                raw[0] = y;
+                raw[1] = -x;
                 break;
             default:
-                channel.values[0] = x;
-                channel.values[1] = y;
+                raw[0] = x;
+                raw[1] = y;
                 break;
         }
-        channel.values[2] = event.values[2] / unit;
+        raw[2] = event.values[2] / unit;
+        // A center taken in another orientation no longer matches the screen axes.
+        if (!gyro && center != null && rotation != centerRotation) center = null;
+        updateValues(channel);
+    }
+
+    private void updateValues(Channel channel) {
+        float[] raw = channel.raw;
+        float[] out = channel.values;
+        if (channel != accelerometer || center == null) {
+            out[0] = raw[0];
+            out[1] = raw[1];
+            out[2] = raw[2];
+            return;
+        }
+        // Rotate the reading by the rotation that takes the center pose to flat (0, 0, 1).
+        float[] c = normalized(center);
+        float cx = c[0], cy = c[1], cz = c[2];
+        // Rodrigues rotation about axis k = c x z, by the angle between c and z.
+        float kx = cy, ky = -cx; // (c x (0,0,1)) without normalising; |k| = sin(angle)
+        float sin = (float) Math.sqrt(kx * kx + ky * ky);
+        if (sin < 1e-6f) {
+            if (cz >= 0f) {
+                out[0] = raw[0];
+                out[1] = raw[1];
+                out[2] = raw[2];
+            } else {
+                out[0] = raw[0];
+                out[1] = -raw[1];
+                out[2] = -raw[2];
+            }
+            return;
+        }
+        kx /= sin;
+        ky /= sin;
+        float cos = cz;
+        float vx = raw[0], vy = raw[1], vz = raw[2];
+        float dot = kx * vx + ky * vy; // k has no z component
+        // k x v
+        float crx = ky * vz;
+        float cry = -kx * vz;
+        float crz = kx * vy - ky * vx;
+        out[0] = vx * cos + crx * sin + kx * dot * (1f - cos);
+        out[1] = vy * cos + cry * sin + ky * dot * (1f - cos);
+        out[2] = vz * cos + crz * sin;
+    }
+
+    private static float[] normalized(float[] v) {
+        float length = (float) Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (length < 1e-6f) return new float[] {0f, 0f, 1f};
+        return new float[] {v[0] / length, v[1] / length, v[2] / length};
     }
 
     @Override
@@ -161,6 +255,7 @@ final class AndroidMotionSensors implements DefaultLifecycleObserver, SensorEven
     private static final class Channel {
         final Sensor sensor;
         final float[] values = new float[3];
+        final float[] raw = new float[3];
         int requestedPeriod;
         int registeredPeriod;
         long startedAt;

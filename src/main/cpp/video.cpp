@@ -293,10 +293,11 @@ void Video::drawOutput(VideoLayout& layout, bool drawBackground) {
 
         glUseProgram(shader.gProgram);
 
-        auto vertices = isLastPass ? layout.getForegroundVertices() : layout.getFramebufferVertices();
-        glBindBuffer(GL_ARRAY_BUFFER, vboPosition);
-        glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STREAM_DRAW);
-        glVertexAttribPointer(shader.gvPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
+        // Earlier passes work on the whole frame. Only the last one places it on the surface.
+        const bool drawParts = isLastPass && &layout == &videoLayout && !partLayouts.empty();
+        auto& target = drawParts ? partLayouts.front() : layout;
+
+        uploadPositions(isLastPass ? target.getForegroundVertices() : target.getFramebufferVertices(), shader.gvPositionHandle);
         glEnableVertexAttribArray(shader.gvPositionHandle);
 
         auto coordinates = layout.getTextureCoordinates();
@@ -319,17 +320,16 @@ void Video::drawOutput(VideoLayout& layout, bool drawBackground) {
 
         glUniform1f(shader.gScreenDensityHandle, getScreenDensity(layout));
 
-        const bool clip = isLastPass && layout.isCropped();
-        if (clip) {
-            auto box = layout.getScissorBox();
-            glEnable(GL_SCISSOR_TEST);
-            glScissor(box[0], box[1], box[2], box[3]);
+        if (isLastPass) {
+            drawClipped(target);
+        } else {
+            glDrawArrays(GL_TRIANGLES, 0, 6);
         }
-
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-
-        if (clip) {
-            glDisable(GL_SCISSOR_TEST);
+        if (drawParts) {
+            for (size_t part = 1; part < partLayouts.size(); ++part) {
+                uploadPositions(partLayouts[part].getForegroundVertices(), shader.gvPositionHandle);
+                drawClipped(partLayouts[part]);
+            }
         }
 
         glDisableVertexAttribArray(shader.gvPositionHandle);
@@ -343,6 +343,27 @@ void Video::drawOutput(VideoLayout& layout, bool drawBackground) {
         glBindTexture(GL_TEXTURE_2D, 0);
 
         glUseProgram(0);
+    }
+}
+
+void Video::uploadPositions(const std::array<float, 12>& vertices, GLint handle) {
+    glBindBuffer(GL_ARRAY_BUFFER, vboPosition);
+    glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STREAM_DRAW);
+    glVertexAttribPointer(handle, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
+}
+
+void Video::drawClipped(VideoLayout& layout) {
+    const bool clip = layout.isCropped();
+    if (clip) {
+        auto box = layout.getScissorBox();
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(box[0], box[1], box[2], box[3]);
+    }
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    if (clip) {
+        glDisable(GL_SCISSOR_TEST);
     }
 }
 
@@ -448,6 +469,18 @@ void Video::updateSourceCrop(Rect crop) {
     isDirty = true;
 }
 
+void Video::updateScreenParts(const ScreenParts& parts) {
+    if (parts.empty() && partLayouts.empty()) return;
+    partLayouts.clear();
+    for (const auto& part : parts) {
+        VideoLayout layout = videoLayout;
+        layout.updateSourceCrop(part.source);
+        layout.updateViewportSize(part.bounds, true);
+        partLayouts.push_back(layout);
+    }
+    isDirty = true;
+}
+
 float Video::getScreenDensity(VideoLayout& layout) {
     return std::min(layout.getScreenWidth() / getTextureWidth(), layout.getScreenHeight() / getTextureHeight());
 }
@@ -469,6 +502,7 @@ void Video::onNewFrame(const void *data, unsigned width, unsigned height, size_t
 
 void Video::updateScreenSize(unsigned width, unsigned height) {
     videoLayout.updateScreenSize(width, height);
+    for (auto& layout : partLayouts) layout.updateScreenSize(width, height);
 }
 
 void Video::updateViewportSize(Rect viewportRect, bool stretch) {
@@ -487,6 +521,7 @@ void Video::updateRendererSize(unsigned int width, unsigned int height) {
 void Video::updateRotation(float rotation) {
     videoLayout.updateRotation(rotation);
     secondaryLayout.updateRotation(rotation);
+    for (auto& layout : partLayouts) layout.updateRotation(rotation);
 }
 
 Video::Video(

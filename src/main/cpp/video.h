@@ -30,6 +30,7 @@
 #include "utils/rect.h"
 #include "immersivemode.h"
 #include "videolayout.h"
+#include "screenparts.h"
 
 namespace libretrodroid {
 
@@ -89,6 +90,9 @@ public:
      */
     void updateSecondaryOutput(ANativeWindow* window, Rect crop);
 
+    /** Draws each part at its own place on the main surface; empty draws the frame in one piece. */
+    void updateScreenParts(const ScreenParts& parts);
+
     void renderFrame();
 
     /**
@@ -115,6 +119,8 @@ public:
 private:
     void updateProgram();
     void drawOutput(VideoLayout& layout, bool drawBackground);
+    void uploadPositions(const std::array<float, 12>& vertices, GLint handle);
+    static void drawClipped(VideoLayout& layout);
     void renderSecondaryOutput();
     void releaseSecondaryOutput();
 
@@ -139,6 +145,8 @@ private:
     bool immersiveModeEnabled = false;
     ImmersiveMode immersiveMode;
     VideoLayout videoLayout;
+    /** One for each screen part, stretched to its place. Empty unless parts are set. */
+    std::vector<VideoLayout> partLayouts;
 
     VideoLayout secondaryLayout;
     ANativeWindow* secondaryWindow = nullptr;

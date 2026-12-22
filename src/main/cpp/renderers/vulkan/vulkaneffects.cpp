@@ -17,7 +17,8 @@ namespace {
 
 constexpr VkFormat PASS_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr uint32_t FRAGMENT_PARAMS_OFFSET = 32;
-// HD mode draws twice before the picture, the background four times, and there can be two outputs.
+// HD mode draws twice before the picture, the background four times, and the picture is drawn at most
+// twice: on two outputs, or as two screen parts on one.
 constexpr uint32_t DESCRIPTOR_SETS_PER_FRAME = 8;
 
 /** Specialization constants shared by the HD mode shaders, at the IDs the shaders declare. */

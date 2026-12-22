@@ -72,8 +72,15 @@ class GLRetroView(
         LibretroDroid.setViewportAlignment(value.value)
     }
 
-    fun applyPresentationViewport(rect: RectF, stretch: Boolean, onApplied: (FloatArray) -> Unit) {
+    /** @param screenParts see [LibretroDroid.setScreenParts]; their places must lie inside [rect]. */
+    fun applyPresentationViewport(
+        rect: RectF,
+        stretch: Boolean,
+        screenParts: FloatArray = FloatArray(0),
+        onApplied: (FloatArray) -> Unit,
+    ) {
         queueEvent {
+            LibretroDroid.setScreenParts(screenParts)
             val bounds = LibretroDroid.setPresentationViewport(rect.left, rect.top, rect.width(), rect.height(), stretch)
             post { onApplied(bounds) }
         }

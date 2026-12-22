@@ -50,6 +50,7 @@
 #include "vulkan/vulkancontext.h"
 #include "renderers/vulkan/vulkanrenderer.h"
 #include "utils/rect.h"
+#include "screenparts.h"
 
 namespace libretrodroid {
 
@@ -167,6 +168,13 @@ public:
     /** Touch on the secondary output, normalized to its picture; outside [0, 1] releases. */
     void onSecondaryTouchEvent(float x, float y);
 
+    /**
+     * Draws each of [parts] at its own place inside the viewport instead of the frame in one piece.
+     * Ignored while the main surface shows a crop or a secondary window is attached. Empty turns it
+     * off. Call it on the render thread.
+     */
+    void setScreenParts(ScreenParts parts);
+
     void resetGlobalVariables();
 
     void* getCoreMemoryData(unsigned id);
@@ -182,6 +190,8 @@ public:
 
 private:
     void applyDualScreenOutputs();
+    /** Needs [outputsLock]. */
+    void applyScreenParts();
     void updateAudioSampleRateMultiplier();
     void updateAudioTimeStretch();
     void applyScreenRefreshRate();
@@ -217,6 +227,9 @@ private:
     Rect primaryCrop = Rect(0.0F, 0.0F, 1.0F, 1.0F);
     ANativeWindow* secondaryWindow = nullptr;
     Rect secondaryCrop = Rect(0.0F, 0.0F, 1.0F, 1.0F);
+    /** What was asked for, and what is drawn now. Render thread only. */
+    ScreenParts screenParts;
+    ScreenParts activeScreenParts;
 
     Rect viewportRect = Rect(0.0F, 0.0F, 1.0F, 1.0F);
     unsigned int viewportAlignment = V_ALIGN_CENTER;

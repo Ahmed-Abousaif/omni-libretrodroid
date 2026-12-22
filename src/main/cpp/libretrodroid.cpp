@@ -445,7 +445,10 @@ void LibretroDroid::onTouchEvent(float xAxis, float yAxis) {
     if (!inputActive.load(std::memory_order_acquire)) {
         return;
     }
-    if (video) {
+    if (!activeScreenParts.empty()) {
+        auto [x, y] = mapTouchToFrame(activeScreenParts, xAxis, yAxis);
+        input.onMotionEvent(0, Input::MOTION_SOURCE_POINTER, x, y);
+    } else if (video) {
         auto [x, y] = video->getLayout().getRelativePosition(xAxis, yAxis);
         input.onMotionEvent(0, Input::MOTION_SOURCE_POINTER, x, y);
     } else if (vulkanRenderer) {
@@ -680,6 +683,8 @@ void LibretroDroid::destroy() {
         }
         primaryCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
         secondaryCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
+        screenParts.clear();
+        activeScreenParts.clear();
         outputsDirty = false;
     }
     core = nullptr;
@@ -1150,6 +1155,21 @@ void LibretroDroid::applyDualScreenOutputs() {
         vulkanRenderer->updateSourceCrop(primaryCrop);
         vulkanRenderer->updateSecondaryOutput(secondaryWindow, secondaryCrop);
     }
+    applyScreenParts();
+}
+
+void LibretroDroid::setScreenParts(ScreenParts parts) {
+    std::lock_guard<std::mutex> lock(outputsLock);
+    if (sameParts(parts, screenParts)) return;
+    screenParts = std::move(parts);
+    applyScreenParts();
+}
+
+void LibretroDroid::applyScreenParts() {
+    const bool wholeFrame = sameRect(primaryCrop, Rect(0.0f, 0.0f, 1.0f, 1.0f));
+    activeScreenParts = secondaryWindow == nullptr && wholeFrame ? screenParts : ScreenParts {};
+    if (video) video->updateScreenParts(activeScreenParts);
+    if (vulkanRenderer) vulkanRenderer->updateScreenParts(activeScreenParts);
 }
 
 void LibretroDroid::onSecondaryTouchEvent(float x, float y) {

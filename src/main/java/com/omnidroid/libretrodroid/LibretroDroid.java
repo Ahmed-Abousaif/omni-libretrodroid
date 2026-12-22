@@ -150,6 +150,15 @@ public class LibretroDroid {
         float secondaryX, float secondaryY, float secondaryWidth, float secondaryHeight
     );
 
+    /**
+     * Draws parts of the frame at their own places on the main surface, such as the two screens of
+     * a DS. Each part is eight numbers: the x, y, width and height of its source in the frame, then
+     * of its place on the surface, normalized with a top-left origin. An empty array draws the
+     * frame in one piece. Has no effect while {@link #setDualScreenOutputs} splits the frame. Call
+     * it on the emulation thread.
+     */
+    public static native void setScreenParts(float[] parts);
+
     /** Touch on the secondary surface, normalized to its picture. Values outside 0..1 release. */
     public static native void onSecondaryTouchEvent(float x, float y);
 

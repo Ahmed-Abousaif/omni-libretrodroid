@@ -17,6 +17,7 @@
 #include "../../vulkan/vulkancontext.h"
 #include "../../vulkan/vulkanshaders.h"
 #include "../../utils/rect.h"
+#include "../../screenparts.h"
 #include "vulkaneffects.h"
 
 #ifndef VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME
@@ -186,6 +187,12 @@ public:
      */
     void updateSecondaryOutput(ANativeWindow* window, Rect crop);
 
+    /**
+     * Draws each part at its own place on the main surface; empty draws the frame in one piece.
+     * Thread-safe; applied on the next frame.
+     */
+    void updateScreenParts(const ScreenParts& parts);
+
     double getLastGpuTimeMs() const { return lastGpuTimeMs; }
 
     bool isReady() const { return initialized && swapchain != VK_NULL_HANDLE; }
@@ -226,6 +233,8 @@ private:
         VkFramebuffer framebuffer = VK_NULL_HANDLE;
         VkExtent2D extent { 0, 0 };
         const DrawParams* params = nullptr;
+        /** Drawn instead of the whole picture when not empty. */
+        const std::vector<DrawParams>* parts = nullptr;
         /** Covers the output with the dynamic background. Null leaves the borders black. */
         const VulkanEffects::QuadTransform* background = nullptr;
     };
@@ -292,6 +301,8 @@ private:
     VulkanEffects::QuadTransform cachedPush {};
     VkRect2D cachedScissor { { 0, 0 }, { 0, 0 } };
     Rect sourceCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);
+    ScreenParts screenParts;
+    std::vector<DrawParams> partParams;
     SecondaryOutput secondary {};
 
     std::mutex outputsMutex;
@@ -300,6 +311,7 @@ private:
     bool backgroundChanged = false;
     /** Width in the high half, height in the low half. */
     std::atomic<uint64_t> sourceSize { 0 };
+    std::optional<ScreenParts> pendingScreenParts;
     bool pendingSecondary = false;
     ANativeWindow* pendingSecondaryWindow = nullptr;
     Rect pendingSecondaryCrop = Rect(0.0f, 0.0f, 1.0f, 1.0f);

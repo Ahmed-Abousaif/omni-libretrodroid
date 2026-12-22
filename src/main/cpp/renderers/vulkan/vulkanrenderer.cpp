@@ -586,6 +586,12 @@ void VulkanRenderer::updateSecondaryOutput(ANativeWindow* window, Rect crop) {
     isDirtyFlag = true;
 }
 
+void VulkanRenderer::updateScreenParts(const ScreenParts& parts) {
+    std::lock_guard<std::mutex> lock(outputsMutex);
+    pendingScreenParts = parts;
+    isDirtyFlag = true;
+}
+
 bool VulkanRenderer::createSwapchain() {
     VkPhysicalDevice gpu = VulkanContext::getInstance().getGpu();
     VkDevice device = VulkanContext::getInstance().getDevice();
@@ -906,6 +912,13 @@ void VulkanRenderer::recomputePushConstants() {
     cachedPush = params.push;
     cachedScissor = params.scissor;
     isLetterboxed = params.letterboxed;
+
+    partParams.clear();
+    for (const auto& part : screenParts) {
+        partParams.push_back(computeDrawParams(part.bounds, part.source, currentTransform, swapchainExtent));
+    }
+    // The space between the parts has to be cleared, or covered by the background.
+    if (!partParams.empty()) isLetterboxed = true;
 }
 
 VulkanRenderer::DrawParams VulkanRenderer::computeDrawParams(
@@ -997,6 +1010,12 @@ void VulkanRenderer::recordOutput(
         if (frame.view == VK_NULL_HANDLE) return;
         if (params.letterboxed && target.background) {
             effects.drawBackground(cmd, *target.background, getContentBounds(), target.extent);
+        }
+        if (target.parts != nullptr && !target.parts->empty()) {
+            for (const auto& part : *target.parts) {
+                effects.drawFrame(cmd, frame, part.push, part.scissor, target.extent);
+            }
+            return;
         }
         effects.drawFrame(cmd, frame, params.push, params.scissor, target.extent);
     };
@@ -1098,6 +1117,13 @@ void VulkanRenderer::applyPendingOutputs() {
     Rect crop(0.0f, 0.0f, 1.0f, 1.0f);
     {
         std::lock_guard<std::mutex> lock(outputsMutex);
+        if (pendingScreenParts.has_value()) {
+            if (!sameParts(*pendingScreenParts, screenParts)) {
+                screenParts = std::move(*pendingScreenParts);
+                pushConstantsDirty = true;
+            }
+            pendingScreenParts.reset();
+        }
         if (pendingSecondary) {
             changed = true;
             window = pendingSecondaryWindow;
@@ -1537,6 +1563,7 @@ bool VulkanRenderer::renderFrame() {
     mainTarget.framebuffer = imageIndex < swapchainFramebuffers.size() ? swapchainFramebuffers[imageIndex] : VK_NULL_HANDLE;
     mainTarget.extent = swapchainExtent;
     mainTarget.params = &mainParams;
+    mainTarget.parts = &partParams;
     const VulkanEffects::QuadTransform wholeScreen =
         computeDrawParams(Rect(0.0f, 0.0f, 1.0f, 1.0f), Rect(0.0f, 0.0f, 1.0f, 1.0f), currentTransform, swapchainExtent).push;
     mainTarget.background = &wholeScreen;

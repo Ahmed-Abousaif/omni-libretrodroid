@@ -761,6 +761,30 @@ JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setDualScr
     );
 }
 
+JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_setScreenParts(
+    JNIEnv* env,
+    jclass obj,
+    jfloatArray values
+) {
+    constexpr jsize FLOATS_PER_PART = 8;
+    ScreenParts parts;
+    const jsize size = values != nullptr ? env->GetArrayLength(values) : 0;
+    if (size > 0 && size % FLOATS_PER_PART == 0) {
+        std::vector<jfloat> v(size);
+        env->GetFloatArrayRegion(values, 0, size, v.data());
+        for (jsize i = 0; i < size; i += FLOATS_PER_PART) {
+            // Also false for NaN.
+            const bool valid = v[i + 2] > 0.0f && v[i + 3] > 0.0f && v[i + 6] > 0.0f && v[i + 7] > 0.0f;
+            if (!valid) {
+                parts.clear();
+                break;
+            }
+            parts.push_back({ Rect(v[i], v[i + 1], v[i + 2], v[i + 3]), Rect(v[i + 4], v[i + 5], v[i + 6], v[i + 7]) });
+        }
+    }
+    LibretroDroid::getInstance().setScreenParts(std::move(parts));
+}
+
 JNIEXPORT void JNICALL Java_com_omnidroid_libretrodroid_LibretroDroid_onSecondaryTouchEvent(
     JNIEnv* env,
     jclass obj,

@@ -92,9 +92,14 @@ public:
     void renderFrame();
 
     /**
-     * Draws the last game frame again, even when duplicate frames are skipped. GLSurfaceView swaps
-     * buffers after every draw call, so a refresh that draws nothing shows a stale or blank buffer.
+     * GLSurfaceView swaps buffers after every refresh, so one that draws nothing shows a stale or
+     * blank buffer. Call this before the core runs; afterwards [drewThisRefresh] tells whether a
+     * frame was drawn, by a video callback or otherwise.
      */
+    void beginRefresh() { drewFrame = false; }
+    bool drewThisRefresh() const { return drewFrame; }
+
+    /** Draws the last game frame again, even when duplicate frames are skipped. */
     void redrawLastFrame();
 
     void onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -126,6 +131,7 @@ private:
     std::optional<ShaderManager::Config> loadedShaderType = std::nullopt;
 
     bool isDirty = false;
+    bool drewFrame = false;
     bool skipDuplicateFrames = false;
 
     std::vector<ShaderChainEntry> shadersChain;

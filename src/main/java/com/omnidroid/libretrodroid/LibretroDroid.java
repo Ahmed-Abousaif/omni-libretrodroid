@@ -176,6 +176,36 @@ public class LibretroDroid {
         AndroidMotionSensors.bind(view, lifecycle);
     }
 
+    /** Tilt reads the right stick only when the device has no accelerometer. */
+    public static final int MOTION_STICK_AUTO = 0;
+    /** Tilt always reads the right stick of port 0. */
+    public static final int MOTION_STICK_ALWAYS = 1;
+    /** Tilt never reads the right stick. */
+    public static final int MOTION_STICK_OFF = 2;
+
+    /**
+     * Chooses where accelerometer readings come from while motion sensors are enabled.
+     * Applies to the current game and later ones until changed.
+     */
+    public static void setMotionStickMode(int mode) {
+        AndroidMotionSensors.setStickMode(mode);
+    }
+
+    /** True while the accelerometer reported to the core comes from the right stick. */
+    public static boolean isMotionStickActive() {
+        return AndroidMotionSensors.isStickActive();
+    }
+
+    /**
+     * Treats the device's current pose as level for accelerometer readings, until the screen
+     * rotates or the game ends. Returns false when no accelerometer is being read.
+     */
+    public static boolean recenterMotionSensors() {
+        return AndroidMotionSensors.recenterCurrent();
+    }
+
+    static native void setMotionStickFallback(boolean enabled);
+
     static native void setMotionSensorProvider(AndroidMotionSensors provider);
 
     public static native void onKeyboardEvent(boolean down, int key, int character, int modifiers);
